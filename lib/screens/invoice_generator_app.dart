@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:get/get_core/src/get_main.dart';
@@ -16,6 +17,19 @@ import 'package:image/image.dart' as img;
 import 'package:share_plus/share_plus.dart';
 import 'dart:typed_data' show Uint8List;
 
+import '../core/calculation/invoice_calculator.dart';
+import '../core/debug/debug_seed_helper.dart';
+import '../core/india/gst_state_codes.dart';
+import '../core/india/upi_qr_helper.dart';
+import '../core/theme/app_theme.dart';
+import '../core/theme/theme_controller.dart';
+import '../features/invoice/data/invoice_pdf_builder.dart';
+import '../features/invoice/domain/invoice_template.dart';
+import '../features/invoice/presentation/invoice_preview_screen.dart';
+import '../features/invoice/presentation/widgets/signature_pad_dialog.dart';
+import '../features/invoice/presentation/widgets/sticky_total_bar.dart';
+import '../features/invoice/presentation/widgets/template_picker_sheet.dart';
+import '../features/onboarding/presentation/onboarding_screen.dart';
 import '../model/invoice_info.dart';
 import '../services/Admob_service.dart';
 import 'home_page.dart';
@@ -33,24 +47,20 @@ class InvoiceGeneratorApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        primarySwatch: Colors.blue,
-        cardTheme: CardThemeData(
-          elevation: 4,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-        ),
-        inputDecorationTheme: InputDecorationTheme(
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-          filled: true,
-          fillColor: Colors.grey[100],
-        ),
-      ),
-      navigatorObservers: [routeObserver],
-      home: const HomePage(),
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: AppSettingsController.themeMode,
+      builder: (context, mode, _) {
+        return MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: AppTheme.light(),
+          darkTheme: AppTheme.dark(),
+          themeMode: mode,
+          navigatorObservers: [routeObserver],
+          home: AppSettingsController.isOnboardingDone
+              ? const HomePage()
+              : const OnboardingScreen(),
+        );
+      },
     );
   }
 }
@@ -72,12 +82,14 @@ class InvoiceHomePage extends StatefulWidget {
 class _InvoiceHomePageState extends State<InvoiceHomePage>
     with WidgetsBindingObserver {
   final AdController adController = Get.put(AdController());
-  bool _adFinished = false;
+  bool _adFinished = true;
 
   final _formKey = GlobalKey<FormState>();
   String _selectedColor = 'Blue';
   String _selectedLayout = 'Professional';
   File? _logoFile;
+  File? _signatureFile;
+  File? _stampFile;
   final ImagePicker _picker = ImagePicker();
 
   final Map<String, Color> _colorOptions = {
@@ -99,10 +111,11 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
 
   String _clientEmail = '';
   List<Map<String, dynamic>> _items = [
-    {'description': '', 'quantity': 0, 'price': 0.0},
+    {'description': '', 'quantity': 1.0, 'price': 0.0},
   ];
 
-  String _selectedCurrency = '\$'; // Default to USD
+  String _selectedCurrency = '₹'; // India-first default (INR)
+  InvoiceTemplateType _selectedTemplate = InvoiceTemplateType.classicGst;
   final Map<String, String> _currencyOptions = {
     'USD': '\$',
     'EUR': '€',
@@ -148,6 +161,8 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
 
   final TextEditingController _clientCompanyController =
       TextEditingController();
+  final TextEditingController _clientGstinController =
+      TextEditingController();
   final TextEditingController _clientCityStateZipController =
       TextEditingController();
   final TextEditingController _clientCountryController =
@@ -156,6 +171,15 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
       TextEditingController();
   final TextEditingController _invoiceDateController = TextEditingController();
   final TextEditingController _dueDateController = TextEditingController();
+  final TextEditingController _discountController = TextEditingController();
+  final TextEditingController _businessEmailController =
+      TextEditingController();
+  final TextEditingController _businessPhoneController =
+      TextEditingController();
+  final TextEditingController _upiIdController = TextEditingController();
+  final TextEditingController _notesController = TextEditingController();
+  double _discountPercentage = 0.0;
+  bool _isEstimate = false;
   List<Map<String, TextEditingController>> _itemControllers = [];
 
   @override
@@ -163,23 +187,11 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
     super.initState();
     // Initialize item controllers for the default item
 
-    if (widget.showInterstitialOnLoad) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        adController.showOrLoadInterstitialAd(
-          context,
-          onAdFinished: () {
-            setState(() {
-              _adFinished = true;
-            });
-          },
-        );
-      });
-    } else {
-      _adFinished = true;
-    }
+    // Ads disabled for now
+    _adFinished = true;
     _itemControllers.add({
       'description': TextEditingController(),
-      'quantity': TextEditingController(),
+      'quantity': TextEditingController(text: '1'),
       'price': TextEditingController(),
     });
     // Initialize date controllers with default values
@@ -188,13 +200,236 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
 
     if (widget.invoiceKey != null && widget.invoiceKey!.isNotEmpty) {
       _loadSavedInfo();
+    } else {
+      _applyDefaultBusinessAndNextNumber();
+    }
+  }
+
+  void _applyDefaultBusinessAndNextNumber() {
+    final profile = AppSettingsController.getDefaultBusinessProfile();
+    if (profile.isNotEmpty) {
+      _businessName = profile['businessName'] ?? '';
+      _yourName = profile['yourName'] ?? '';
+      _businessAddress = profile['businessAddress'] ?? '';
+      _companyCityStateZip = profile['companyCityStateZip'] ?? '';
+      _companyCountry = profile['companyCountry'] ?? '';
+      _taxId = profile['taxId'] ?? '';
+
+      _businessNameController.text = _businessName;
+      _yourNameController.text = _yourName;
+      _businessAddressController.text = _businessAddress;
+      _companyCityStateZipController.text = _companyCityStateZip;
+      _companyCountryController.text = _companyCountry;
+      _taxIdController.text = _taxId;
+      _businessPhoneController.text = profile['businessPhone'] ?? '';
+      _businessEmailController.text = profile['businessEmail'] ?? '';
+      _upiIdController.text = profile['upiId'] ?? '';
+
+      final savedCurrency = profile['currency'];
+      if (savedCurrency != null && _currencyOptions.values.contains(savedCurrency)) {
+        _selectedCurrency = savedCurrency;
+      }
+
+      final logoPath = profile['logoPath'] ?? '';
+      if (logoPath.isNotEmpty && File(logoPath).existsSync()) {
+        _logoFile = File(logoPath);
+      }
+      final sigPath = profile['signaturePath'] ?? '';
+      if (sigPath.isNotEmpty && File(sigPath).existsSync()) {
+        _signatureFile = File(sigPath);
+      }
+      final stampPath = profile['stampPath'] ?? '';
+      if (stampPath.isNotEmpty && File(stampPath).existsSync()) {
+        _stampFile = File(stampPath);
+      }
+    }
+
+    // Auto-increment invoice number based on saved count
+    if (Hive.isBoxOpen('invoiceBox')) {
+      final count = Hive.box<InvoiceInfo>('invoiceBox').length + 1;
+      _invoiceNumber = 'INV-${count.toString().padLeft(3, '0')}';
+      _invoiceNumberController.text = _invoiceNumber;
+    }
+  }
+
+  void _applyDebugScenario(DebugInvoiceScenario s) {
+    for (final cMap in _itemControllers) {
+      cMap['description']?.dispose();
+      cMap['quantity']?.dispose();
+      cMap['price']?.dispose();
+    }
+
+    setState(() {
+      _businessName = s.businessName;
+      _yourName = s.yourName;
+      _businessAddress = s.businessAddress;
+      _companyCityStateZip = s.companyCityStateZip;
+      _companyCountry = s.companyCountry;
+      _taxId = s.taxId;
+
+      _businessNameController.text = s.businessName;
+      _yourNameController.text = s.yourName;
+      _businessAddressController.text = s.businessAddress;
+      _companyCityStateZipController.text = s.companyCityStateZip;
+      _companyCountryController.text = s.companyCountry;
+      _taxIdController.text = s.taxId;
+      _businessPhoneController.text = s.businessPhone;
+      _businessEmailController.text = s.businessEmail;
+      _upiIdController.text = s.upiId;
+
+      _clientCompany = s.clientCompany;
+      _clientEmail = s.clientEmail;
+      _clientCityStateZip = s.clientCityStateZip;
+      _clientCountry = s.clientCountry;
+
+      _clientCompanyController.text = s.clientCompany;
+      _clientEmailController.text = s.clientEmail;
+      _clientCityStateZipController.text = s.clientCityStateZip;
+      _clientCountryController.text = s.clientCountry;
+
+      _invoiceNumber = s.invoiceNumber;
+      _invoiceNumberController.text = s.invoiceNumber;
+      _selectedCurrency = s.currency;
+      _taxPercentage = s.taxPercentage;
+      _taxController.text = s.taxPercentage.toString();
+      _discountPercentage = s.discountPercentage;
+      _discountController.text =
+          s.discountPercentage > 0 ? s.discountPercentage.toString() : '';
+      _notesController.text = s.notes;
+
+      _items = s.items
+          .map((item) => Map<String, dynamic>.from(item))
+          .toList();
+      _itemControllers = _items
+          .map(
+            (item) => {
+              'description': TextEditingController(
+                text: item['description'].toString(),
+              ),
+              'quantity': TextEditingController(
+                text: item['quantity'].toString(),
+              ),
+              'price': TextEditingController(
+                text: item['price'].toString(),
+              ),
+            },
+          )
+          .toList();
+    });
+
+    (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
+      SnackBar(content: Text('Loaded scenario: ${s.label}')),
+    );
+  }
+
+  Future<void> _saveDefaultBusiness() async {
+    await AppSettingsController.saveDefaultBusinessProfile({
+      'businessName': _businessNameController.text.trim(),
+      'yourName': _yourNameController.text.trim(),
+      'businessAddress': _businessAddressController.text.trim(),
+      'companyCityStateZip': _companyCityStateZipController.text.trim(),
+      'companyCountry': _companyCountryController.text.trim(),
+      'taxId': _taxIdController.text.trim(),
+      'businessPhone': _businessPhoneController.text.trim(),
+      'businessEmail': _businessEmailController.text.trim(),
+      'upiId': _upiIdController.text.trim(),
+      'currency': _selectedCurrency,
+      'logoPath': _logoFile?.path ?? '',
+      'signaturePath': _signatureFile?.path ?? '',
+      'stampPath': _stampFile?.path ?? '',
+    });
+    if (!mounted) return;
+    (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
+      const SnackBar(
+        content: Text('Business profile saved for future invoices'),
+      ),
+    );
+  }
+
+  Future<void> _pickSavedClient() async {
+    if (!Hive.isBoxOpen('invoiceBox')) return;
+    final box = Hive.box<InvoiceInfo>('invoiceBox');
+    final seen = <String>{};
+    final clients = <InvoiceInfo>[];
+    for (final item in box.values) {
+      final name = item.clientCompany.trim();
+      if (name.isNotEmpty && seen.add(name.toLowerCase())) {
+        clients.add(item);
+      }
+    }
+
+    if (clients.isEmpty) {
+      if (!mounted) return;
+      (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
+        const SnackBar(content: Text('No saved clients yet — save an invoice first')),
+      );
+      return;
+    }
+
+    final picked = await showModalBottomSheet<InvoiceInfo>(
+      context: context,
+      useSafeArea: true,
+      builder: (context) {
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(20, 16, 20, 8),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Select Saved Client',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ),
+            const Divider(height: 1),
+            Flexible(
+              child: ListView.separated(
+                shrinkWrap: true,
+                itemCount: clients.length,
+                separatorBuilder: (_, __) => const Divider(height: 1),
+                itemBuilder: (context, index) {
+                  final c = clients[index];
+                  return ListTile(
+                    leading: const Icon(Icons.person_outline),
+                    title: Text(c.clientCompany),
+                    subtitle: Text(
+                      [
+                        if (c.clientEmail.isNotEmpty) c.clientEmail,
+                        if (c.clientCityStateZip.isNotEmpty) c.clientCityStateZip,
+                      ].join(' • '),
+                    ),
+                    onTap: () => Navigator.of(context).pop(c),
+                  );
+                },
+              ),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (picked != null && mounted) {
+      setState(() {
+        _clientCompany = picked.clientCompany;
+        _clientEmail = picked.clientEmail;
+        _clientCityStateZip = picked.clientCityStateZip;
+        _clientCountry = picked.clientCountry;
+
+        _clientCompanyController.text = _clientCompany;
+        _clientEmailController.text = _clientEmail;
+        _clientCityStateZipController.text = _clientCityStateZip;
+        _clientCountryController.text = _clientCountry;
+      });
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      adController.checkAndLoadAdsIfNeeded();
+      // Ads disabled for now
+      // adController.checkAndLoadAdsIfNeeded();
     }
   }
 
@@ -209,11 +444,17 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
     _companyCountryController.dispose();
     _taxIdController.dispose();
     _clientCompanyController.dispose();
+    _clientGstinController.dispose();
     _clientCityStateZipController.dispose();
     _clientCountryController.dispose();
     _invoiceNumberController.dispose();
     _invoiceDateController.dispose();
     _dueDateController.dispose();
+    _discountController.dispose();
+    _businessEmailController.dispose();
+    _businessPhoneController.dispose();
+    _upiIdController.dispose();
+    _notesController.dispose();
     for (var controllerMap in _itemControllers) {
       controllerMap['description']?.dispose();
       controllerMap['quantity']?.dispose();
@@ -291,14 +532,10 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
 
     if (result) {
       // print("Invoice saved successfully.");
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Invoice saved successfully.')));
+      (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(SnackBar(content: Text('Invoice saved successfully.')));
     } else {
       // print("An invoice with this key already exists!");
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Please use diff key to save.')));
+      (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(SnackBar(content: Text('Please use diff key to save.')));
     }
   }
 
@@ -1080,21 +1317,434 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
     ];
   }
 
-  double calculateTotal() {
-    double subtotal = 0.0;
-    for (var item in _items) {
-      subtotal += item['quantity'] * item['price'];
+  Widget _sectionHeader(BuildContext context, IconData icon, String title) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Row(
+      children: [
+        Icon(icon, size: 17, color: colorScheme.onSurfaceVariant),
+        const SizedBox(width: 8),
+        Text(
+          title,
+          style: Theme.of(context).textTheme.titleSmall?.copyWith(
+            fontWeight: FontWeight.w700,
+            color: colorScheme.onSurface,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _drawSignature() async {
+    final file = await SignaturePadDialog.show(context);
+    if (file != null) {
+      await AppSettingsController.addSavedSignature(file.path);
+      if (mounted) {
+        setState(() => _signatureFile = file);
+      }
     }
-    double taxAmount = subtotal * (_taxPercentage / 100);
-    return subtotal + taxAmount;
+  }
+
+  Future<void> _pickSignatureImage() async {
+    final picked = await _picker.pickImage(source: ImageSource.gallery);
+    if (picked != null) {
+      await AppSettingsController.addSavedSignature(picked.path);
+      if (mounted) {
+        setState(() => _signatureFile = File(picked.path));
+      }
+    }
+  }
+
+  Future<void> _pickStampImage() async {
+    final picked = await _picker.pickImage(source: ImageSource.gallery);
+    if (picked != null) {
+      await AppSettingsController.addSavedStamp(picked.path);
+      if (mounted) {
+        setState(() => _stampFile = File(picked.path));
+      }
+    }
+  }
+
+  Widget _savedMediaStrip({
+    required String label,
+    required List<String> paths,
+    required String? selectedPath,
+    required ValueChanged<File> onSelect,
+    required Future<void> Function(String) onRemove,
+  }) {
+    final existing = paths.where((p) => File(p).existsSync()).toList();
+    if (existing.isEmpty) return const SizedBox.shrink();
+
+    final colorScheme = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 8),
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            color: colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 6),
+        SizedBox(
+          height: 52,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: existing.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            itemBuilder: (context, index) {
+              final path = existing[index];
+              final isSelected = path == selectedPath;
+              return Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  InkWell(
+                    onTap: () => onSelect(File(path)),
+                    borderRadius: BorderRadius.circular(8),
+                    child: Container(
+                      width: 72,
+                      height: 50,
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: isSelected
+                              ? colorScheme.primary
+                              : colorScheme.outline,
+                          width: isSelected ? 2 : 1,
+                        ),
+                      ),
+                      child: Image.file(
+                        File(path),
+                        fit: BoxFit.contain,
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    top: -4,
+                    right: -4,
+                    child: GestureDetector(
+                      onTap: () async {
+                        final confirm = await showDialog<bool>(
+                          context: context,
+                          builder: (ctx) => AlertDialog(
+                            title: Text(
+                              label.toLowerCase().contains('stamp')
+                                  ? 'Delete Saved Stamp?'
+                                  : 'Delete Saved Signature?',
+                            ),
+                            content: const Text(
+                              'This will remove it from your saved collection.',
+                            ),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.of(ctx).pop(false),
+                                child: const Text('Cancel'),
+                              ),
+                              FilledButton(
+                                onPressed: () => Navigator.of(ctx).pop(true),
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: Colors.red,
+                                ),
+                                child: const Text('Delete'),
+                              ),
+                            ],
+                          ),
+                        );
+                        if (confirm == true) {
+                          await onRemove(path);
+                          if (mounted) {
+                            setState(() {
+                              if (_signatureFile?.path == path) {
+                                _signatureFile = null;
+                              }
+                              if (_stampFile?.path == path) {
+                                _stampFile = null;
+                              }
+                            });
+                          }
+                        }
+                      },
+                      child: CircleAvatar(
+                        radius: 9,
+                        backgroundColor: colorScheme.surfaceContainerHighest,
+                        child: Icon(
+                          Icons.close,
+                          size: 11,
+                          color: colorScheme.onSurface,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _openItemCatalog() async {
+    final catalog = AppSettingsController.getCatalogItems();
+    await showModalBottomSheet<void>(
+      context: context,
+      useSafeArea: true,
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            final currentList = AppSettingsController.getCatalogItems();
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 12, 8),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Saved Item Catalog',
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: () async {
+                          var savedCount = 0;
+                          for (final item in _items) {
+                            final name = (item['description'] ?? '').toString().trim();
+                            final price = (item['price'] as num?)?.toDouble() ?? 0.0;
+                            if (name.isNotEmpty) {
+                              await AppSettingsController.saveCatalogItem(name, price);
+                              savedCount++;
+                            }
+                          }
+                          setSheetState(() {});
+                          if (mounted && savedCount > 0) {
+                            (ScaffoldMessenger.of(this.context)..clearSnackBars()).showSnackBar(
+                              SnackBar(content: Text('Saved $savedCount item(s) to catalog')),
+                            );
+                          }
+                        },
+                        icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+                        label: const Text('Save Current'),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                if (currentList.isEmpty && catalog.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.all(24),
+                    child: Text(
+                      'No saved items yet. Add an item on the invoice and tap "Save Current".',
+                      textAlign: TextAlign.center,
+                    ),
+                  )
+                else
+                  Flexible(
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      itemCount: currentList.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final entry = currentList[index];
+                        final name = entry['name'].toString();
+                        final price = (entry['price'] as num?)?.toDouble() ?? 0.0;
+                        return ListTile(
+                          leading: const Icon(Icons.add_circle_outline),
+                          title: Text(name),
+                          subtitle: Text('$_selectedCurrency${price.toStringAsFixed(2)}'),
+                          trailing: IconButton(
+                            icon: const Icon(Icons.delete_outline, size: 19),
+                            onPressed: () async {
+                              await AppSettingsController.removeCatalogItem(name);
+                              setSheetState(() {});
+                            },
+                          ),
+                          onTap: () {
+                            setState(() {
+                              // Replace first blank item if empty, else append
+                              if (_items.length == 1 &&
+                                  (_items[0]['description'] ?? '').toString().trim().isEmpty &&
+                                  ((_items[0]['price'] as num?)?.toDouble() ?? 0.0) == 0.0) {
+                                _items[0] = {
+                                  'description': name,
+                                  'quantity': 1.0,
+                                  'price': price,
+                                };
+                                _itemControllers[0]['description']!.text = name;
+                                _itemControllers[0]['quantity']!.text = '1';
+                                _itemControllers[0]['price']!.text = price.toString();
+                              } else {
+                                _items.add({
+                                  'description': name,
+                                  'quantity': 1.0,
+                                  'price': price,
+                                });
+                                _itemControllers.add({
+                                  'description': TextEditingController(text: name),
+                                  'quantity': TextEditingController(text: '1'),
+                                  'price': TextEditingController(text: price.toString()),
+                                });
+                              }
+                            });
+                            Navigator.of(sheetCtx).pop();
+                          },
+                        );
+                      },
+                    ),
+                  ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _openTemplatePicker() async {
+    final picked = await TemplatePickerSheet.show(
+      context,
+      currentTemplate: _selectedTemplate,
+    );
+    if (picked != null && mounted) {
+      setState(() => _selectedTemplate = picked);
+    }
+  }
+
+  bool get _isInterState {
+    final sellerState = GstStateCodes.stateCodeFromGstin(_taxIdController.text);
+    final clientState =
+        GstStateCodes.stateCodeFromGstin(_clientGstinController.text);
+    if (sellerState != null && clientState != null) {
+      return sellerState != clientState;
+    }
+    return false;
+  }
+
+  Future<void> _previewSelectedTemplatePdf() async {
+    try {
+      final upi = _upiIdController.text.trim();
+      final notesText = _notesController.text.trim();
+      final combinedNotes = [
+        if (upi.isNotEmpty) 'UPI ID: $upi',
+        if (notesText.isNotEmpty) notesText,
+      ].join('\n');
+
+      final payload = InvoicePdfPayload(
+        businessName: _businessNameController.text.trim(),
+        businessAddress: _businessAddressController.text.trim(),
+        businessEmail: _businessEmailController.text.trim(),
+        businessPhone: _businessPhoneController.text.trim(),
+        businessGstin: _taxIdController.text.trim(),
+        clientName: _yourNameController.text.trim(),
+        clientCompany: _clientCompanyController.text.trim(),
+        clientAddress: _clientCityStateZipController.text.trim(),
+        clientEmail: _clientEmailController.text.trim(),
+        clientGstin: _clientGstinController.text.trim().toUpperCase(),
+        invoiceNumber: _invoiceNumberController.text.trim().isEmpty
+            ? (_isEstimate ? 'EST-001' : 'INV-001')
+            : _invoiceNumberController.text.trim(),
+        issueDate: _invoiceDateController.text.trim(),
+        dueDate: _dueDateController.text.trim(),
+        currencySymbol: _selectedCurrency,
+        taxPercentage: _taxPercentage,
+        discountPercentage: _discountPercentage,
+        isInterState: _isInterState,
+        isEstimate: _isEstimate,
+        items: _items
+            .map(
+              (item) => InvoicePdfLineItem(
+                description: (item['description'] ?? '').toString(),
+                quantity: (item['quantity'] as num?)?.toDouble() ?? 0.0,
+                price: (item['price'] as num?)?.toDouble() ?? 0.0,
+              ),
+            )
+            .toList(),
+        notes: combinedNotes,
+        upiUri: UpiQrHelper.buildPaymentUri(
+          upiId: upi,
+          payeeName: _businessNameController.text.trim(),
+          amountPaise: calculateDetailedInvoice().grandTotalPaise,
+          invoiceNumber: _invoiceNumberController.text.trim().isEmpty
+              ? 'INV-001'
+              : _invoiceNumberController.text.trim(),
+        ),
+        logoBytes: _logoFile != null ? await _logoFile!.readAsBytes() : null,
+        signatureBytes: _signatureFile != null && _signatureFile!.existsSync()
+            ? await _signatureFile!.readAsBytes()
+            : null,
+        stampBytes: _stampFile != null && _stampFile!.existsSync()
+            ? await _stampFile!.readAsBytes()
+            : null,
+      );
+
+      if (!mounted) return;
+      final updatedTemplate = await Navigator.of(context).push<InvoiceTemplateType>(
+        MaterialPageRoute(
+          builder: (_) => InvoicePreviewScreen(
+            payload: payload,
+            initialTemplate: _selectedTemplate,
+          ),
+        ),
+      );
+      if (updatedTemplate != null && mounted) {
+        setState(() => _selectedTemplate = updatedTemplate);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
+        SnackBar(content: Text('Could not open preview: $e')),
+      );
+    }
+  }
+
+  CalculatedInvoice calculateDetailedInvoice({
+    DocumentType documentType = DocumentType.taxInvoice,
+    String businessStateCode = '27',
+    String placeOfSupplyStateCode = '27',
+    bool enableRoundOff = false,
+  }) {
+    final gstRateBps = (_taxPercentage * 100).round();
+    final discountBps = (_discountPercentage * 100).round();
+    final inputs = _items.map((item) {
+      final qty = (item['quantity'] as num?)?.toDouble() ?? 0.0;
+      final price = (item['price'] as num?)?.toDouble() ?? 0.0;
+      return InvoiceLineInput(
+        name: (item['description'] ?? '').toString(),
+        quantityMillis: (qty * 1000).round(),
+        ratePaise: (price * 100).round(),
+        discountType: DiscountType.percent,
+        discountValue: discountBps,
+        gstRateBps: gstRateBps,
+      );
+    }).toList();
+
+    return InvoiceCalculator.calculate(
+      items: inputs,
+      documentType: documentType,
+      businessStateCode: businessStateCode,
+      placeOfSupplyStateCode: placeOfSupplyStateCode,
+      enableRoundOff: enableRoundOff,
+    );
+  }
+
+  double calculateTotal() {
+    final calculated = calculateDetailedInvoice();
+    return calculated.grandTotalPaise / 100.0;
   }
 
   void _addItem() {
     setState(() {
-      _items.add({'description': '', 'quantity': 0, 'price': 0.0});
+      _items.add({'description': '', 'quantity': 1.0, 'price': 0.0});
       _itemControllers.add({
         'description': TextEditingController(),
-        'quantity': TextEditingController(),
+        'quantity': TextEditingController(text: '1'),
         'price': TextEditingController(),
       });
     });
@@ -1220,7 +1870,7 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
 
     final snackBar = SnackBar(content: Text('PDF saved to ${file.path}'));
 
-    await ScaffoldMessenger.of(context).showSnackBar(snackBar).closed;
+    await (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(snackBar).closed;
     await OpenFile.open(file.path);
   }
 
@@ -1232,7 +1882,7 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
         _itemControllers.removeAt(index);
       });
     } else {
-      ScaffoldMessenger.of(context).showSnackBar(
+      (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
         const SnackBar(content: Text('At least one item is required')),
       );
     }
@@ -1245,177 +1895,129 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
     }
     return Scaffold(
       // bottomNavigationBar: Container(child:  Obx(() => adController.getBannerAdWidget2()),),
+      bottomNavigationBar: StickyTotalBar(
+        grandTotalPaise: calculateDetailedInvoice().grandTotalPaise,
+        actionLabel: 'Preview (${getTemplateMeta(_selectedTemplate).name})',
+        onAction: _previewSelectedTemplatePdf,
+      ),
       appBar: AppBar(
         automaticallyImplyLeading: false,
         // 👈 removes the back button
-        title: const Text(''),
-        centerTitle: true,
+        title: const Text('New Invoice'),
+        centerTitle: false,
         actions: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8.0),
-            child: Row(
-              children: [
-                ElevatedButton.icon(
-                  onPressed: () {
-                    // if (_formKey.currentState!.validate()) {
-                    if (_businessNameController.text.isNotEmpty &&
-                        _clientCompanyController.text.isNotEmpty) {
-                      if (widget.invoiceKey != null &&
-                          widget.invoiceKey!.isNotEmpty) {
-                        _saveInfo(widget.invoiceKey!);
-                      } else {
-                        showKeyNameDialog(context);
-                      }
-                    } else {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text(
-                            "Your company and Client's company are necessary to save form",
+          PopupMenuButton<DebugInvoiceScenario>(
+            tooltip: 'Demo: Fill Scenario',
+            icon: const Icon(Icons.science_outlined),
+              onSelected: _applyDebugScenario,
+              itemBuilder: (context) => kDebugInvoiceScenarios
+                  .map(
+                    (s) => PopupMenuItem(
+                      value: s,
+                      child: ListTile(
+                        title: Text(
+                          s.label,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
-                      );
-                    }
-                  },
-                  icon: const Icon(
-                    Icons.save,
-                    size: 16,
-                    color: Color(0xFF2E8B77),
-                  ),
-                  label: const Text(
-                    'Save',
-                    style: TextStyle(color: Color(0xFF2E8B77)),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 8,
-                    ),
-                    textStyle: const TextStyle(fontSize: 12),
-                  ),
-                ),
-
-                const SizedBox(width: 5),
-                ElevatedButton.icon(
-                  onPressed: () {
-                    if (_formKey.currentState!.validate()) {
-                      _generatePDF();
-                    } else {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text("Please fill necessary fields"),
+                        subtitle: Text(
+                          s.subtitle,
+                          style: const TextStyle(fontSize: 11),
                         ),
-                      );
-                    }
-                  },
-                  icon: const Icon(
-                    Icons.picture_as_pdf,
-                    size: 16,
-                    color: Color(0xFF2E8B77),
-                  ),
-                  label: const Text(
-                    'Preview',
-                    style: TextStyle(color: Color(0xFF2E8B77)),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 8,
+                        contentPadding: EdgeInsets.zero,
+                      ),
                     ),
-                    textStyle: const TextStyle(fontSize: 12),
-                  ),
-                ),
-
-                const SizedBox(width: 5),
-                ElevatedButton.icon(
-                  onPressed: () {
-                    if (_formKey.currentState!.validate()) {
-                      _generateAndSharePdf();
-                    } else {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text("Please fill necessary fields"),
-                        ),
-                      );
-                    }
-                  },
-                  icon: const Icon(
-                    Icons.share,
-                    size: 16,
-                    color: Color(0xFF2E8B77),
-                  ),
-                  label: const Text(
-                    'Share',
-                    style: TextStyle(color: Color(0xFF2E8B77)),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 8,
-                    ),
-                    textStyle: const TextStyle(fontSize: 12),
-                  ),
-                ),
-
-                const SizedBox(width: 5),
-                ElevatedButton.icon(
-                  onPressed: () {
-                    if (_formKey.currentState!.validate()) {
-                      // Show Rewarded Ad first
-                      adController.showOrLoadRewardedAd(
-                        onRewarded: () {
-                          // User watched the ad and earned the reward
-                          _generateAndSavePDF();
-                        },
-                      );
-                    } else {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text("Please fill necessary fields"),
-                        ),
-                      );
-                    }
-                  },
-                  icon: Image.asset(
-                    'assets/images/download_icon.png',
-                    height: 16,
-                    width: 16,
-                  ),
-                  label: const Text(
-                    'Download',
-                    style: TextStyle(color: Color(0xFF2E8B77)),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 8,
-                    ),
-                    textStyle: const TextStyle(fontSize: 12),
-                  ),
-                ),
-              ],
+                  )
+                  .toList(),
             ),
+          IconButton(
+            tooltip: 'Choose Template',
+            onPressed: _openTemplatePicker,
+            icon: const Icon(Icons.style_outlined),
+          ),
+          IconButton(
+            tooltip: 'Save Invoice',
+            onPressed: () {
+              if (_businessNameController.text.isNotEmpty &&
+                  _clientCompanyController.text.isNotEmpty) {
+                if (widget.invoiceKey != null &&
+                    widget.invoiceKey!.isNotEmpty) {
+                  _saveInfo(widget.invoiceKey!);
+                } else {
+                  showKeyNameDialog(context);
+                }
+              } else {
+                (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
+                  const SnackBar(
+                    content: Text(
+                      "Your company and Client's company are necessary to save form",
+                    ),
+                  ),
+                );
+              }
+            },
+            icon: const Icon(Icons.save_outlined),
+          ),
+          IconButton(
+            tooltip: 'Share PDF',
+            onPressed: () {
+              if (_formKey.currentState!.validate()) {
+                _generateAndSharePdf();
+              } else {
+                (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
+                  const SnackBar(
+                    content: Text("Please fill necessary fields"),
+                  ),
+                );
+              }
+            },
+            icon: const Icon(Icons.share_outlined),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'More options',
+            onSelected: (value) {
+              if (!_formKey.currentState!.validate()) {
+                (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
+                  const SnackBar(
+                    content: Text("Please fill necessary fields"),
+                  ),
+                );
+                return;
+              }
+              if (value == 'preview') {
+                _previewSelectedTemplatePdf();
+              } else if (value == 'download') {
+                _generateAndSavePDF();
+              }
+            },
+            itemBuilder: (context) => const [
+              PopupMenuItem(
+                value: 'preview',
+                child: ListTile(
+                  leading: Icon(Icons.picture_as_pdf_outlined),
+                  title: Text('Preview Template PDF'),
+                  contentPadding: EdgeInsets.zero,
+                ),
+              ),
+              PopupMenuItem(
+                value: 'download',
+                child: ListTile(
+                  leading: Icon(Icons.download_outlined),
+                  title: Text('Download PDF'),
+                  contentPadding: EdgeInsets.zero,
+                ),
+              ),
+            ],
           ),
         ],
         flexibleSpace: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              colors: [Color(0xFFE9DFFF), Color(0xFFD1E7FF)],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              stops: [0.0, 1.0],
-            ),
-          ),
+          color: Theme.of(context).colorScheme.surface,
         ),
       ),
       body: Container(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            colors: [Color(0xFFE9DFFF), Color(0xFFD1E7FF)],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            stops: [0.0, 1.0],
-          ),
-        ),
+        color: Theme.of(context).scaffoldBackgroundColor,
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(16),
           child: Form(
@@ -1423,76 +2025,174 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // Theme and Layout Selection
-                FadeInDown(
-                  duration: const Duration(milliseconds: 500),
-                  child: Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Preferences',
-                            style: GoogleFonts.poppins(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
-                              color: const Color(0xFF2C3E50),
+                // Active Template Banner (Unslop surface-stepped)
+                Builder(
+                  builder: (context) {
+                    final meta = getTemplateMeta(_selectedTemplate);
+                    final colorScheme = Theme.of(context).colorScheme;
+
+                    return Card(
+                      margin: EdgeInsets.zero,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 14,
+                        ),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 40,
+                              height: 40,
+                              decoration: BoxDecoration(
+                                color: colorScheme.surfaceContainerLow,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: colorScheme.outline),
+                              ),
+                              child: Icon(
+                                Icons.description_outlined,
+                                size: 20,
+                                color: colorScheme.primary,
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 16),
-                          DropdownButtonFormField<String>(
-                            value: _selectedColor,
-                            decoration: const InputDecoration(
-                              labelText: 'Color Theme',
-                              prefixIcon: Icon(Icons.color_lens),
-                            ),
-                            items:
-                                _colorOptions.keys
-                                    .map(
-                                      (color) => DropdownMenuItem(
-                                        value: color,
-                                        child: Text(color),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          meta.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .titleMedium
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                        ),
                                       ),
-                                    )
-                                    .toList(),
-                            onChanged: (value) {
-                              setState(() {
-                                _selectedColor = value!;
-                              });
-                            },
-                          ),
-                          const SizedBox(height: 16),
-                          DropdownButtonFormField<String>(
-                            value: _selectedLayout,
-                            decoration: const InputDecoration(
-                              labelText: 'Layout Style',
-                              prefixIcon: Icon(Icons.grid_view),
-                            ),
-                            items:
-                                _layoutOptions
-                                    .map(
-                                      (layout) => DropdownMenuItem(
-                                        value: layout,
-                                        child: Text(layout),
+                                      const SizedBox(width: 8),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 7,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: colorScheme.primary
+                                              .withValues(alpha: 0.12),
+                                          borderRadius:
+                                              BorderRadius.circular(6),
+                                        ),
+                                        child: Text(
+                                          meta.badge,
+                                          style: TextStyle(
+                                            color: colorScheme.primary,
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
                                       ),
-                                    )
-                                    .toList(),
-                            onChanged: (value) {
-                              setState(() {
-                                _selectedLayout = value!;
-                              });
-                            },
-                          ),
-                          const SizedBox(height: 16),
-                          DropdownButtonFormField<String>(
-                            value: _selectedCurrency,
-                            decoration: const InputDecoration(
-                              labelText: 'Currency',
-                              prefixIcon: Icon(Icons.monetization_on),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    meta.subtitle,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodySmall
+                                        ?.copyWith(
+                                          color: colorScheme.onSurfaceVariant,
+                                        ),
+                                  ),
+                                ],
+                              ),
                             ),
-                            items:
-                                _currencyOptions.entries
+                            const SizedBox(width: 8),
+                            OutlinedButton(
+                              onPressed: _openTemplatePicker,
+                              style: OutlinedButton.styleFrom(
+                                side: BorderSide(color: colorScheme.outline),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 8,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                              ),
+                              child: const Text(
+                                'Change',
+                                style: TextStyle(fontWeight: FontWeight.w600),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                const SizedBox(height: 12),
+                // Brand & Currency (Minimalist)
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _sectionHeader(
+                          context,
+                          Icons.tune_outlined,
+                          'Brand & Currency',
+                        ),
+                        const SizedBox(height: 14),
+                        Row(
+                          children: [
+                            InkWell(
+                              onTap: _pickLogo,
+                              borderRadius: BorderRadius.circular(12),
+                              child: Container(
+                                width: 64,
+                                height: 64,
+                                decoration: BoxDecoration(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .surfaceContainerHighest,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .outlineVariant,
+                                  ),
+                                ),
+                                clipBehavior: Clip.antiAlias,
+                                child: _logoFile != null &&
+                                        _logoFile!.existsSync()
+                                    ? Image.file(
+                                        _logoFile!,
+                                        fit: BoxFit.cover,
+                                      )
+                                    : Icon(
+                                        Icons.add_photo_alternate_outlined,
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .primary,
+                                      ),
+                              ),
+                            ),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: DropdownButtonFormField<String>(
+                                value: _selectedCurrency,
+                                decoration: const InputDecoration(
+                                  labelText: 'Currency',
+                                  prefixIcon: Icon(Icons.currency_exchange),
+                                ),
+                                items: _currencyOptions.entries
                                     .map(
                                       (entry) => DropdownMenuItem(
                                         value: entry.value,
@@ -1502,105 +2202,43 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                                       ),
                                     )
                                     .toList(),
-                            onChanged: (value) {
-                              setState(() {
-                                _selectedCurrency = value!;
-                                // print("_selectedCurrency" + _selectedCurrency);
-                              });
-                            },
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-
-                // Logo Upload
-                const SizedBox(height: 16),
-                FadeInDown(
-                  duration: const Duration(milliseconds: 600),
-                  child: Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Business Logo',
-                            style: GoogleFonts.poppins(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
-                              color: const Color(0xFF2C3E50),
+                                onChanged: (value) {
+                                  setState(() {
+                                    _selectedCurrency = value!;
+                                  });
+                                },
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 12),
-                          Row(
-                            children: [
-                              Expanded(
-                                child:
-                                    _logoFile != null && _logoFile!.existsSync()
-                                        ? ClipRRect(
-                                          borderRadius: BorderRadius.circular(
-                                            8,
-                                          ),
-                                          child: Image.file(
-                                            _logoFile!,
-                                            height: 80,
-                                            fit: BoxFit.contain,
-                                          ),
-                                        )
-                                        : Container(
-                                          height: 80,
-                                          decoration: BoxDecoration(
-                                            color: Colors.grey[200],
-                                            borderRadius: BorderRadius.circular(
-                                              8,
-                                            ),
-                                          ),
-                                          child: const Center(
-                                            child: Text('No logo selected'),
-                                          ),
-                                        ),
-                              ),
-                              const SizedBox(width: 12),
-                              ElevatedButton.icon(
-                                onPressed: _pickLogo,
-                                icon: const Icon(
-                                  Icons.upload,
-                                  size: 18,
-                                  color: Color(0xFF2E8B77),
-                                ),
-                                label: const Text(
-                                  'Upload',
-                                  style: TextStyle(color: Color(0xFF2E8B77)),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
+                          ],
+                        ),
+                      ],
                     ),
                   ),
                 ),
 
                 // Business Info
-                const SizedBox(height: 16),
-                FadeInDown(
-                  duration: const Duration(milliseconds: 700),
-                  child: Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Business Information',
-                            style: GoogleFonts.poppins(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
-                              color: const Color(0xFF2C3E50),
+                const SizedBox(height: 12),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            _sectionHeader(
+                              context,
+                              Icons.storefront_outlined,
+                              'Your Business',
                             ),
-                          ),
+                            TextButton.icon(
+                              onPressed: _saveDefaultBusiness,
+                              icon: const Icon(Icons.bookmark_add_outlined, size: 17),
+                              label: const Text('Save Default'),
+                            ),
+                          ],
+                        ),
                           const SizedBox(height: 12),
                           TextFormField(
                             controller: _businessNameController,
@@ -1672,26 +2310,30 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                       ),
                     ),
                   ),
-                ),
 
                 // Client Info
-                const SizedBox(height: 16),
-                FadeInDown(
-                  duration: const Duration(milliseconds: 800),
-                  child: Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Client Information',
-                            style: GoogleFonts.poppins(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
-                              color: const Color(0xFF2C3E50),
+                const SizedBox(height: 12),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            _sectionHeader(
+                              context,
+                              Icons.person_outline,
+                              'Bill To (Client)',
                             ),
-                          ),
+                            TextButton.icon(
+                              onPressed: _pickSavedClient,
+                              icon: const Icon(Icons.people_outline, size: 17),
+                              label: const Text('Pick Client'),
+                            ),
+                          ],
+                        ),
                           const SizedBox(height: 12),
                           TextFormField(
                             controller: _clientCompanyController,
@@ -1745,117 +2387,173 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                             ),
                             onChanged: (value) => _clientCountry = value,
                           ),
+                          const SizedBox(height: 12),
+                          TextFormField(
+                            controller: _clientGstinController,
+                            textCapitalization: TextCapitalization.characters,
+                            decoration: InputDecoration(
+                              labelText: 'Client GSTIN (Optional)',
+                              prefixIcon: const Icon(Icons.verified_user_outlined),
+                              helperText: _clientGstinController.text.trim().length >= 2
+                                  ? (_isInterState
+                                      ? 'Inter-state supply detected -> IGST'
+                                      : 'Same state -> CGST + SGST')
+                                  : 'Auto-splits CGST+SGST or IGST',
+                            ),
+                            onChanged: (_) => setState(() {}),
+                          ),
                         ],
                       ),
                     ),
                   ),
-                ),
-                Obx(() => adController.getBannerAdWidget2()),
+                // Ads disabled for now
+                // Obx(() => adController.getBannerAdWidget2()),
 
                 // Invoice Details
-                const SizedBox(height: 16),
-                FadeInDown(
-                  duration: const Duration(milliseconds: 850),
-                  child: Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Invoice Details',
-                            style: GoogleFonts.poppins(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
-                              color: const Color(0xFF2C3E50),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          TextFormField(
-                            controller: _invoiceNumberController,
-                            decoration: const InputDecoration(
-                              labelText: 'Invoice #',
-                              prefixIcon: Icon(Icons.numbers),
-                            ),
-                            onChanged: (value) => _invoiceNumber = value,
-                            // validator: (value) => value!.isEmpty ? 'Required' : null,
-                          ),
-                          const SizedBox(height: 12),
-                          TextFormField(
-                            controller: _invoiceDateController,
-                            decoration: const InputDecoration(
-                              labelText: 'Invoice Date (YYYY-MM-DD)',
-                              prefixIcon: Icon(Icons.calendar_today),
-                            ),
-                            readOnly: true,
-                            // Prevent manual input
-                            onTap: () async {
-                              DateTime? pickedDate = await showDatePicker(
-                                context: context,
-                                initialDate: DateTime.now(),
-                                firstDate: DateTime(2000),
-                                lastDate: DateTime(2100),
-                              );
-                              if (pickedDate != null) {
-                                setState(() {
-                                  _invoiceDate =
-                                      pickedDate.toString().split(' ')[0];
-                                  _invoiceDateController.text = _invoiceDate;
-                                });
-                              }
+                const SizedBox(height: 12),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _sectionHeader(
+                          context,
+                          Icons.receipt_long_outlined,
+                          'Invoice Details',
+                        ),
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: double.infinity,
+                          child: SegmentedButton<bool>(
+                            showSelectedIcon: false,
+                            segments: const [
+                              ButtonSegment(
+                                value: false,
+                                icon: Icon(Icons.receipt_long_outlined, size: 17),
+                                label: Text('Tax Invoice'),
+                              ),
+                              ButtonSegment(
+                                value: true,
+                                icon: Icon(Icons.request_quote_outlined, size: 17),
+                                label: Text('Estimate / Quote'),
+                              ),
+                            ],
+                            selected: {_isEstimate},
+                            onSelectionChanged: (s) {
+                              setState(() {
+                                _isEstimate = s.first;
+                                final cur = _invoiceNumberController.text.trim();
+                                if (_isEstimate && cur.startsWith('INV-')) {
+                                  _invoiceNumberController.text =
+                                      cur.replaceFirst('INV-', 'EST-');
+                                  _invoiceNumber = _invoiceNumberController.text;
+                                } else if (!_isEstimate &&
+                                    cur.startsWith('EST-')) {
+                                  _invoiceNumberController.text =
+                                      cur.replaceFirst('EST-', 'INV-');
+                                  _invoiceNumber = _invoiceNumberController.text;
+                                }
+                              });
                             },
-                            onChanged: (value) => _invoiceDate = value,
                           ),
-                          const SizedBox(height: 12),
-                          TextFormField(
-                            controller: _dueDateController,
-                            decoration: const InputDecoration(
-                              labelText: 'Due Date (YYYY-MM-DD)',
-                              prefixIcon: Icon(Icons.calendar_month),
+                        ),
+                        const SizedBox(height: 12),
+                        TextFormField(
+                          controller: _invoiceNumberController,
+                          decoration: const InputDecoration(
+                            labelText: 'Invoice #',
+                            prefixIcon: Icon(Icons.tag),
+                          ),
+                          onChanged: (value) => _invoiceNumber = value,
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextFormField(
+                                controller: _invoiceDateController,
+                                decoration: const InputDecoration(
+                                  labelText: 'Issue Date',
+                                  prefixIcon: Icon(Icons.calendar_today, size: 18),
+                                ),
+                                readOnly: true,
+                                onTap: () async {
+                                  DateTime? pickedDate = await showDatePicker(
+                                    context: context,
+                                    initialDate: DateTime.now(),
+                                    firstDate: DateTime(2000),
+                                    lastDate: DateTime(2100),
+                                  );
+                                  if (pickedDate != null) {
+                                    setState(() {
+                                      _invoiceDate =
+                                          pickedDate.toString().split(' ')[0];
+                                      _invoiceDateController.text =
+                                          _invoiceDate;
+                                    });
+                                  }
+                                },
+                                onChanged: (value) => _invoiceDate = value,
+                              ),
                             ),
-                            readOnly: true,
-                            // Prevent manual input
-                            onTap: () async {
-                              DateTime? pickedDate = await showDatePicker(
-                                context: context,
-                                initialDate: DateTime.now(),
-                                firstDate: DateTime(2000),
-                                lastDate: DateTime(2100),
-                              );
-                              if (pickedDate != null) {
-                                setState(() {
-                                  _dueDate =
-                                      pickedDate.toString().split(' ')[0];
-                                  _dueDateController.text = _dueDate;
-                                });
-                              }
-                            },
-                            onChanged: (value) => _dueDate = value,
-                          ),
-                        ],
-                      ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextFormField(
+                                controller: _dueDateController,
+                                decoration: const InputDecoration(
+                                  labelText: 'Due Date',
+                                  prefixIcon: Icon(Icons.event_outlined, size: 18),
+                                ),
+                                readOnly: true,
+                                onTap: () async {
+                                  DateTime? pickedDate = await showDatePicker(
+                                    context: context,
+                                    initialDate: DateTime.now(),
+                                    firstDate: DateTime(2000),
+                                    lastDate: DateTime(2100),
+                                  );
+                                  if (pickedDate != null) {
+                                    setState(() {
+                                      _dueDate =
+                                          pickedDate.toString().split(' ')[0];
+                                      _dueDateController.text = _dueDate;
+                                    });
+                                  }
+                                },
+                                onChanged: (value) => _dueDate = value,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
                   ),
                 ),
 
                 // Items
-                const SizedBox(height: 16),
-                FadeInDown(
-                  duration: const Duration(milliseconds: 900),
-                  child: Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Items',
-                            style: GoogleFonts.poppins(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
-                              color: const Color(0xFF2C3E50),
+                const SizedBox(height: 12),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            _sectionHeader(
+                              context,
+                              Icons.list_alt_outlined,
+                              'Line Items',
                             ),
-                          ),
+                            TextButton.icon(
+                              onPressed: _openItemCatalog,
+                              icon: const Icon(Icons.inventory_2_outlined, size: 17),
+                              label: const Text('Quick Add'),
+                            ),
+                          ],
+                        ),
                           const SizedBox(height: 12),
                           ..._items.asMap().entries.map((entry) {
                             int index = entry.key;
@@ -1918,10 +2616,12 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                                           prefixIcon: Icon(Icons.numbers),
                                         ),
                                         keyboardType: TextInputType.number,
-                                        onChanged:
-                                            (value) =>
-                                                _items[index]['quantity'] =
-                                                    int.tryParse(value) ?? 0,
+                                        onChanged: (value) {
+                                          setState(() {
+                                            _items[index]['quantity'] =
+                                                double.tryParse(value) ?? 0.0;
+                                          });
+                                        },
                                       ),
                                     ),
                                     const SizedBox(width: 12),
@@ -1929,19 +2629,20 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                                       child: TextFormField(
                                         controller:
                                             _itemControllers[index]['price'],
-                                        decoration: InputDecoration(
-                                          labelText: 'Price',
-                                          prefixIcon: const Icon(
-                                            Icons.monetization_on,
+                                          decoration: InputDecoration(
+                                            labelText: 'Price',
+                                            prefixIcon: const Icon(
+                                              Icons.payments_outlined,
+                                            ),
+                                            prefixText: _selectedCurrency,
                                           ),
-                                          prefixText: _selectedCurrency,
-                                        ),
                                         keyboardType: TextInputType.number,
-                                        onChanged:
-                                            (value) =>
-                                                _items[index]['price'] =
-                                                    double.tryParse(value) ??
-                                                    0.0,
+                                        onChanged: (value) {
+                                          setState(() {
+                                            _items[index]['price'] =
+                                                double.tryParse(value) ?? 0.0;
+                                          });
+                                        },
                                       ),
                                     ),
                                   ],
@@ -1950,36 +2651,240 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                               ],
                             );
                           }),
-                          TextButton.icon(
-                            onPressed: _addItem,
-                            icon: const Icon(
-                              Icons.add_circle_outline,
-                              color: Color(0xFF2C3E50),
-                            ),
-                            label: Text(
-                              'Add Item',
-                              style: GoogleFonts.poppins(
-                                color: const Color(0xFF2C3E50),
-                              ),
+                          SizedBox(
+                            width: double.infinity,
+                            child: OutlinedButton.icon(
+                              onPressed: _addItem,
+                              icon: const Icon(Icons.add),
+                              label: const Text('Add Item'),
                             ),
                           ),
                           const SizedBox(height: 12),
-                          TextFormField(
-                            controller: _taxController,
-                            decoration: InputDecoration(
-                              labelText: 'Tax (%)',
-                              prefixIcon: const Icon(Icons.percent),
-                              suffixText: '%',
-                            ),
-                            keyboardType: TextInputType.number,
-                            onChanged: (value) {
-                              setState(() {
-                                _taxPercentage = double.tryParse(value) ?? 0.0;
-                              });
-                            },
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextFormField(
+                                  controller: _taxController,
+                                  decoration: const InputDecoration(
+                                    labelText: 'GST / Tax (%)',
+                                    prefixIcon: Icon(Icons.percent),
+                                    suffixText: '%',
+                                  ),
+                                  keyboardType: TextInputType.number,
+                                  onChanged: (value) {
+                                    setState(() {
+                                      _taxPercentage =
+                                          double.tryParse(value) ?? 0.0;
+                                    });
+                                  },
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: TextFormField(
+                                  controller: _discountController,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Discount (%)',
+                                    prefixIcon: Icon(Icons.discount_outlined),
+                                    suffixText: '%',
+                                  ),
+                                  keyboardType: TextInputType.number,
+                                  onChanged: (value) {
+                                    setState(() {
+                                      _discountPercentage =
+                                          double.tryParse(value) ?? 0.0;
+                                    });
+                                  },
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),
+                    ),
+                  ),
+                const SizedBox(height: 12),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _sectionHeader(
+                          context,
+                          Icons.payments_outlined,
+                          'Notes & Payment (Optional)',
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextFormField(
+                                controller: _businessPhoneController,
+                                decoration: const InputDecoration(
+                                  labelText: 'Business Phone',
+                                  prefixIcon: Icon(Icons.phone_outlined),
+                                ),
+                                keyboardType: TextInputType.phone,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextFormField(
+                                controller: _businessEmailController,
+                                decoration: const InputDecoration(
+                                  labelText: 'Business Email',
+                                  prefixIcon: Icon(Icons.email_outlined),
+                                ),
+                                keyboardType: TextInputType.emailAddress,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        TextFormField(
+                          controller: _upiIdController,
+                          decoration: const InputDecoration(
+                            labelText: 'UPI ID (e.g. name@upi)',
+                            prefixIcon: Icon(Icons.qr_code_2_outlined),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        TextFormField(
+                          controller: _notesController,
+                          maxLines: 2,
+                          decoration: const InputDecoration(
+                            labelText: 'Notes / Payment Terms',
+                            hintText: 'Thank you for your business! Net 15 days.',
+                            prefixIcon: Icon(Icons.notes_outlined),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _sectionHeader(
+                          context,
+                          Icons.draw_outlined,
+                          'Signature & Stamp (Optional)',
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Container(
+                                height: 64,
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: Theme.of(context).colorScheme.outline,
+                                  ),
+                                ),
+                                alignment: Alignment.center,
+                                child: _signatureFile != null &&
+                                        _signatureFile!.existsSync()
+                                    ? Image.file(
+                                        _signatureFile!,
+                                        height: 54,
+                                        fit: BoxFit.contain,
+                                      )
+                                    : const Text(
+                                        'No signature',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: Colors.black45,
+                                        ),
+                                      ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            IconButton.outlined(
+                              tooltip: 'Draw Signature',
+                              onPressed: _drawSignature,
+                              icon: const Icon(Icons.draw_outlined, size: 19),
+                            ),
+                            IconButton.outlined(
+                              tooltip: 'Upload Signature PNG',
+                              onPressed: _pickSignatureImage,
+                              icon: const Icon(Icons.upload_file_outlined, size: 19),
+                            ),
+                            if (_signatureFile != null)
+                              IconButton(
+                                tooltip: 'Remove Signature',
+                                onPressed: () =>
+                                    setState(() => _signatureFile = null),
+                                icon: const Icon(Icons.close, size: 18),
+                              ),
+                          ],
+                        ),
+                        _savedMediaStrip(
+                          label: 'Saved Signatures (Tap to use)',
+                          paths: AppSettingsController.getSavedSignatures(),
+                          selectedPath: _signatureFile?.path,
+                          onSelect: (f) => setState(() => _signatureFile = f),
+                          onRemove: AppSettingsController.removeSavedSignature,
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Container(
+                                height: 56,
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: Theme.of(context).colorScheme.outline,
+                                  ),
+                                ),
+                                alignment: Alignment.center,
+                                child: _stampFile != null &&
+                                        _stampFile!.existsSync()
+                                    ? Image.file(
+                                        _stampFile!,
+                                        height: 48,
+                                        fit: BoxFit.contain,
+                                      )
+                                    : const Text(
+                                        'No company stamp',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: Colors.black45,
+                                        ),
+                                      ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            OutlinedButton.icon(
+                              onPressed: _pickStampImage,
+                              icon: const Icon(Icons.approval_outlined, size: 18),
+                              label: const Text('Stamp PNG'),
+                            ),
+                            if (_stampFile != null)
+                              IconButton(
+                                tooltip: 'Remove Stamp',
+                                onPressed: () =>
+                                    setState(() => _stampFile = null),
+                                icon: const Icon(Icons.close, size: 18),
+                              ),
+                          ],
+                        ),
+                        _savedMediaStrip(
+                          label: 'Saved Stamps (Tap to use)',
+                          paths: AppSettingsController.getSavedStamps(),
+                          selectedPath: _stampFile?.path,
+                          onSelect: (f) => setState(() => _stampFile = f),
+                          onRemove: AppSettingsController.removeSavedStamp,
+                        ),
+                      ],
                     ),
                   ),
                 ),

@@ -5,6 +5,8 @@ import 'package:hive_flutter/hive_flutter.dart';
 import 'package:in_app_update/in_app_update.dart';
 import 'package:invoice_generator/screens/invoice_generator_app.dart';
 
+import 'core/theme/app_theme.dart';
+import 'core/theme/theme_controller.dart';
 import 'firebase_options.dart';
 import 'model/invoice_info.dart';
 
@@ -14,6 +16,7 @@ void main() async {
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   await Hive.initFlutter();
   Hive.registerAdapter(InvoiceInfoAdapter());
+  await AppSettingsController.init();
   runApp(const MyApp());
 }
 
@@ -38,13 +41,18 @@ class MyApp extends StatelessWidget {
       top: false,
       left: false,
       right: false,
-      child: MaterialApp(
-        debugShowCheckedModeBanner: false,
-        title: 'Flutter Demo',
-        theme: ThemeData(
-          colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple),
-        ),
-        home: const InvoiceGeneratorApp(),
+      child: ValueListenableBuilder<ThemeMode>(
+        valueListenable: AppSettingsController.themeMode,
+        builder: (context, mode, _) {
+          return MaterialApp(
+            debugShowCheckedModeBanner: false,
+            title: 'Biller Pro',
+            theme: AppTheme.light(),
+            darkTheme: AppTheme.dark(),
+            themeMode: mode,
+            home: const InvoiceGeneratorApp(),
+          );
+        },
       ),
     );
   }
