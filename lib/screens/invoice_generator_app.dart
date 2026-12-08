@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_native_contact_picker/flutter_native_contact_picker.dart';
 import 'package:get/get.dart';
 import 'package:get/get_core/src/get_main.dart';
 import 'package:get/get_state_manager/src/rx_flutter/rx_obx_widget.dart';
@@ -2113,10 +2114,9 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                               ),
                             ),
                             const SizedBox(width: 8),
-                            OutlinedButton(
+                            FilledButton(
                               onPressed: _openTemplatePicker,
-                              style: OutlinedButton.styleFrom(
-                                side: BorderSide(color: colorScheme.outline),
+                              style: FilledButton.styleFrom(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 12,
                                   vertical: 8,
@@ -2337,7 +2337,7 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                           const SizedBox(height: 12),
                           TextFormField(
                             controller: _clientCompanyController,
-                            decoration: const InputDecoration(
+                            decoration: InputDecoration(
                               label: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
@@ -2353,7 +2353,36 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                                   ),
                                 ],
                               ),
-                              prefixIcon: Icon(Icons.business),
+                              prefixIcon: const Icon(Icons.business),
+                              suffixIcon: IconButton(
+                                icon: const Icon(Icons.contacts_outlined),
+                                tooltip: 'Pick from Contacts',
+                                onPressed: () async {
+                                  try {
+                                    final contact =
+                                        await FlutterNativeContactPicker()
+                                            .selectContact();
+                                    if (contact == null || !mounted) return;
+                                    final name =
+                                        contact.fullName?.trim() ?? '';
+                                    if (name.isNotEmpty) {
+                                      setState(() {
+                                        _clientCompany = name;
+                                        _clientCompanyController.text = name;
+                                      });
+                                    }
+                                  } catch (_) {
+                                    if (!mounted) return;
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'Could not open Contacts on this device',
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                },
+                              ),
                             ),
                             onChanged: (value) => _clientCompany = value,
                             validator:
@@ -2653,7 +2682,7 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                           }),
                           SizedBox(
                             width: double.infinity,
-                            child: OutlinedButton.icon(
+                            child: FilledButton.icon(
                               onPressed: _addItem,
                               icon: const Icon(Icons.add),
                               label: const Text('Add Item'),
@@ -2863,7 +2892,7 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                               ),
                             ),
                             const SizedBox(width: 8),
-                            OutlinedButton.icon(
+                            FilledButton.icon(
                               onPressed: _pickStampImage,
                               icon: const Icon(Icons.approval_outlined, size: 18),
                               label: const Text('Stamp PNG'),

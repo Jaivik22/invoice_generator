@@ -52,4 +52,27 @@ class BackupService {
     final decoded = jsonDecode(rawJson) as Map<String, dynamic>;
     return BackupPayload.fromJson(decoded);
   }
+
+  static String exportInvoicesCsv(List<dynamic> invoices) {
+    String esc(Object? v) {
+      final s = (v ?? '').toString().replaceAll('"', '""');
+      return '"$s"';
+    }
+
+    final buf = StringBuffer()
+      ..writeln('Invoice Number,Date,Due Date,Client,Email,Currency,GST %,Tax ID');
+    for (final inv in invoices) {
+      buf.writeln([
+        esc(inv.invoiceNumber),
+        esc(inv.invoiceDate),
+        esc(inv.dueDate),
+        esc(inv.clientCompany),
+        esc(inv.clientEmail),
+        esc(inv.currency),
+        esc(inv.taxPercentage),
+        esc(inv.taxId),
+      ].join(','));
+    }
+    return buf.toString();
+  }
 }

@@ -152,4 +152,38 @@ class AppSettingsController {
       ..removeWhere((m) => m['name'].toString() == name);
     await Hive.box(_boxName).put(_catalogItemsKey, items);
   }
+
+  static const String _billTemplatesKey = 'savedBillTemplates';
+
+  static List<Map<String, dynamic>> getBillTemplates() {
+    if (!Hive.isBoxOpen(_boxName)) return [];
+    final raw = Hive.box(_boxName).get(_billTemplatesKey);
+    if (raw is List) {
+      return raw
+          .whereType<Map>()
+          .map((m) => m.map((k, v) => MapEntry(k.toString(), v)))
+          .toList();
+    }
+    return [];
+  }
+
+  static Future<void> saveBillTemplate({
+    required String name,
+    required double taxPercentage,
+    required List<Map<String, dynamic>> items,
+  }) async {
+    if (!Hive.isBoxOpen(_boxName) || name.trim().isEmpty || items.isEmpty) {
+      return;
+    }
+    final templates = getBillTemplates()
+      ..removeWhere(
+        (t) => t['name'].toString().toLowerCase() == name.trim().toLowerCase(),
+      );
+    templates.insert(0, {
+      'name': name.trim(),
+      'taxPercentage': taxPercentage,
+      'items': items,
+    });
+    await Hive.box(_boxName).put(_billTemplatesKey, templates.take(10).toList());
+  }
 }

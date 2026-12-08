@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter_native_contact_picker/flutter_native_contact_picker.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 
 import '../../../core/india/upi_qr_helper.dart';
@@ -42,6 +43,7 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
   _BotStep _step = _BotStep.chooseDocType;
 
   bool _isEstimate = false;
+  bool _isCreditNote = false;
   String _clientCompany = '';
   String _clientEmail = '';
   String _clientCityStateZip = '';
@@ -51,6 +53,7 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
   String _pendingItemName = '';
   double _pendingItemQty = 1.0;
   double _taxPercentage = 0.0;
+  double _amountPaid = 0.0;
   bool _savedToHistory = false;
 
   late Map<String, String> _businessProfile;
@@ -72,6 +75,7 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
     _messages.clear();
     _items.clear();
     _isEstimate = false;
+    _isCreditNote = false;
     _clientCompany = '';
     _clientEmail = '';
     _clientCityStateZip = '';
@@ -79,6 +83,7 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
     _pendingItemName = '';
     _pendingItemQty = 1.0;
     _taxPercentage = 0.0;
+    _amountPaid = 0.0;
     _savedToHistory = false;
     _step = _BotStep.chooseDocType;
 
@@ -126,23 +131,219 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
     final result = <InvoiceInfo>[];
     for (final info in Hive.box<InvoiceInfo>('invoiceBox').values) {
       final name = info.clientCompany.trim();
-      if (name.isNotEmpty && seen.add(name.toLowerCase())) {
+      final key = '${name.toLowerCase()}|${info.clientEmail.trim().toLowerCase()}';
+      if (name.isNotEmpty && seen.add(key)) {
         result.add(info);
       }
     }
     return result.take(6).toList();
   }
 
-  void _selectDocType(bool isEstimate) {
+  void _showAnalyticsSummary() {
+    if (!Hive.isBoxOpen('invoiceBox')) {
+      setState(() => _addBot('No invoice data available yet.'));
+      return;
+    }
+    final box = Hive.box<InvoiceInfo>('invoiceBox');
+    if (box.isEmpty) {
+      setState(() {
+        _addUser('Summary');
+        _addBot('No invoices yet. Create your first bill below!');
+      });
+      return;
+    }
+
+    final now = DateTime.now();
+    int total = 0, paid = 0, unpaid = 0;
+    int today = 0, week = 0, month = 0, year = 0;
+    final unpaidList = <String>[];
+
+    for (final key in box.keys) {
+      final inv = box.get(key);
+      if (inv == null) continue;
+      total++;
+      final isPaid = AppSettingsController.isInvoicePaid(key.toString());
+      if (isPaid) {
+        paid++;
+      } else {
+        unpaid++;
+        if (unpaidList.length < 5) {
+          unpaidList.add('• ${inv.clientCompany} (#${inv.invoiceNumber})');
+        }
+      }
+      final dt = DateTime.tryParse(inv.invoiceDate.trim());
+      if (dt != null) {
+        if (dt.year == now.year) year++;
+        if (dt.year == now.year && dt.month == now.month) month++;
+        if (now.difference(dt).inDays <= 7 && !dt.isAfter(now)) week++;
+        if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
+          today++;
+        }
+      }
+    }
+
+    final pendingText = unpaidList.isEmpty
+        ? 'All bills are paid!'
+        : 'Pending unpaid:\n${unpaidList.join('\n')}';
+
+    setState(() {
+      _addUser('Summary');
+      _addBot(
+        'Analytics Summary:\n'
+        '• All Time: $total total ($paid paid, $unpaid unpaid)\n'
+        '• Today: $today | Week: $week | Month: $month | Year: $year\n\n'
+        '$pendingText',
+      );
+    });
+  }
+
+  void _selectDocType(bool isEstimate, {bool isCreditNote = false}) {
     setState(() {
       _isEstimate = isEstimate;
-      if (isEstimate && _invoiceNumber.startsWith('INV-')) {
+      _isCreditNote = isCreditNote;
+      if (isCreditNote && _invoiceNumber.startsWith('INV-')) {
+        _invoiceNumber = _invoiceNumber.replaceFirst('INV-', 'CN-');
+      } else if (isEstimate && _invoiceNumber.startsWith('INV-')) {
         _invoiceNumber = _invoiceNumber.replaceFirst('INV-', 'EST-');
       }
-      _addUser(isEstimate ? 'Estimate / Quote' : 'Tax Invoice');
+      _addUser(isCreditNote ? 'Credit Note' : (isEstimate ? 'Estimate / Quote' : 'Tax Invoice'));
       _step = _BotStep.chooseClient;
       _addBot('Who is this ${isEstimate ? 'estimate' : 'bill'} for?\nTap a saved customer or type a name below.');
     });
+  }
+
+  InvoiceInfo? _lastInvoiceForClient(String clientName) {
+    if (!Hive.isBoxOpen('invoiceBox')) return null;
+    final box = Hive.box<InvoiceInfo>('invoiceBox');
+    final target = clientName.trim().toLowerCase();
+    for (var i = box.length - 1; i >= 0; i--) {
+      final inv = box.getAt(i);
+      if (inv != null && inv.clientCompany.trim().toLowerCase() == target) {
+        return inv;
+      }
+    }
+    return null;
+  }
+
+  List<InvoiceInfo> _getRecentInvoices({int limit = 3}) {
+    if (!Hive.isBoxOpen('invoiceBox')) return [];
+    final box = Hive.box<InvoiceInfo>('invoiceBox');
+    final seen = <String>{};
+    final result = <InvoiceInfo>[];
+    for (var i = box.length - 1; i >= 0 && result.length < limit; i--) {
+      final inv = box.getAt(i);
+      if (inv != null && inv.clientCompany.trim().isNotEmpty) {
+        final key = '${inv.clientCompany.toLowerCase()}_${inv.invoiceNumber}';
+        if (seen.add(key)) result.add(inv);
+      }
+    }
+    return result;
+  }
+
+  void _repeatInvoice(InvoiceInfo inv) {
+    setState(() {
+      _isEstimate = inv.invoiceNumber.toUpperCase().startsWith('EST');
+      _clientCompany = inv.clientCompany;
+      _clientEmail = inv.clientEmail;
+      _clientCityStateZip = inv.clientCityStateZip;
+      _clientCountry = inv.clientCountry;
+      _items.clear();
+      _taxPercentage = inv.taxPercentage;
+      _savedToHistory = false;
+      _addUser('Repeat ${inv.clientCompany}');
+      _step = _BotStep.chooseItem;
+      _addBot(
+        'Loaded $_clientCompany (${_taxPercentage.toStringAsFixed(0)}% GST).\n'
+        'Tap a saved item or type an item name.',
+      );
+    });
+  }
+
+  bool _trySmartParse(String raw) {
+    var text = raw.trim();
+    if (text.isEmpty) return false;
+
+    final lower = text.toLowerCase();
+    final isEst = lower.contains('estimate') || lower.contains('quote');
+
+    // Extract GST percentage e.g. "18%" or "18% gst"
+    double? parsedGst;
+    final gstMatch = RegExp(r'(\d+(?:\.\d+)?)\s*%\s*(?:gst|tax)?', caseSensitive: false).firstMatch(text);
+    if (gstMatch != null) {
+      parsedGst = double.tryParse(gstMatch.group(1)!);
+      text = text.replaceRange(gstMatch.start, gstMatch.end, ' ');
+    }
+
+    // Extract quantity e.g. "2x" or "2 x" or "3 pcs"
+    double qty = 1.0;
+    final qtyMatch = RegExp(r'(\d+(?:\.\d+)?)\s*(?:x|pcs?|units?)\b', caseSensitive: false).firstMatch(text);
+    if (qtyMatch != null) {
+      qty = double.tryParse(qtyMatch.group(1)!) ?? 1.0;
+      text = text.replaceRange(qtyMatch.start, qtyMatch.end, ' ');
+    }
+
+    // Extract price (last standalone number)
+    final priceMatches = RegExp(r'\b(\d+(?:\.\d+)?)\b').allMatches(text).toList();
+    if (priceMatches.isEmpty) return false;
+    final lastNum = priceMatches.last;
+    final price = double.tryParse(lastNum.group(1)!);
+    if (price == null || price <= 0) return false;
+    text = text.replaceRange(lastNum.start, lastNum.end, ' ');
+
+    // Strip leading command words
+    text = text
+        .replaceFirst(RegExp(r'^(?:bill|invoice|estimate|quote|for|to)\s+', caseSensitive: false), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (text.isEmpty) return false;
+
+    // Split client & item: match saved client first, else first word = client, rest = item
+    String client = '';
+    String item = '';
+    final savedClients = _getSavedClients();
+    for (final c in savedClients) {
+      final cName = c.clientCompany.trim();
+      if (cName.isNotEmpty && text.toLowerCase().startsWith(cName.toLowerCase())) {
+        client = cName;
+        item = text.substring(cName.length).trim();
+        _clientEmail = c.clientEmail;
+        _clientCityStateZip = c.clientCityStateZip;
+        _clientCountry = c.clientCountry;
+        break;
+      }
+    }
+    if (client.isEmpty) {
+      final parts = text.split(' ');
+      client = parts.first;
+      item = parts.length > 1 ? parts.sublist(1).join(' ') : 'Service';
+    }
+    if (item.isEmpty) item = 'Service';
+
+    final lastInv = _lastInvoiceForClient(client);
+    final gst = parsedGst ?? lastInv?.taxPercentage ?? 0.0;
+
+    setState(() {
+      _isEstimate = isEst;
+      _clientCompany = client;
+      if (lastInv != null && _clientEmail.isEmpty) {
+        _clientEmail = lastInv.clientEmail;
+        _clientCityStateZip = lastInv.clientCityStateZip;
+        _clientCountry = lastInv.clientCountry;
+      }
+      _items
+        ..clear()
+        ..add(InvoicePdfLineItem(description: item, quantity: qty, price: price));
+      _taxPercentage = gst;
+      _savedToHistory = false;
+      _addUser(raw.trim());
+      _step = parsedGst != null || lastInv != null ? _BotStep.ready : _BotStep.chooseGst;
+      _addBot(
+        'Parsed: ${isEst ? 'Estimate' : 'Invoice'} for $client\n'
+        '• $item × ${qty.toStringAsFixed(qty == qty.roundToDouble() ? 0 : 1)} @ $_currency${price.toStringAsFixed(0)}'
+        '${_step == _BotStep.ready ? '\n• GST: ${gst.toStringAsFixed(0)}%\nTap Preview PDF or Save.' : '\nSelect GST % below:'}',
+      );
+    });
+    return true;
   }
 
   void _selectClient({
@@ -152,14 +353,21 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
     String country = '',
   }) {
     if (name.trim().isEmpty) return;
+    final lastInv = _lastInvoiceForClient(name);
     setState(() {
       _clientCompany = name.trim();
-      _clientEmail = email;
-      _clientCityStateZip = city;
-      _clientCountry = country;
+      _clientEmail = email.isNotEmpty ? email : (lastInv?.clientEmail ?? '');
+      _clientCityStateZip = city.isNotEmpty ? city : (lastInv?.clientCityStateZip ?? '');
+      _clientCountry = country.isNotEmpty ? country : (lastInv?.clientCountry ?? '');
+      if (lastInv != null) {
+        _taxPercentage = lastInv.taxPercentage;
+      }
       _addUser(_clientCompany);
       _step = _BotStep.chooseItem;
-      _addBot('Got it! What did you sell to $_clientCompany?\nTap a saved item or type an item name.');
+      final prefNote = lastInv != null
+          ? '\n(Remembered ${lastInv.taxPercentage.toInt()}% GST • Last bill #${lastInv.invoiceNumber} on ${lastInv.invoiceDate})'
+          : '';
+      _addBot('Got it! What did you sell to $_clientCompany?$prefNote\nTap a saved item or type an item name.');
     });
   }
 
@@ -180,9 +388,18 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
   }
 
   void _startCustomItem(String name) {
-    if (name.trim().isEmpty) return;
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return;
+    final catalog = AppSettingsController.getCatalogItems();
+    for (final item in catalog) {
+      if (item['name'].toString().trim().toLowerCase() == trimmed.toLowerCase()) {
+        final savedPrice = (item['price'] as num?)?.toDouble() ?? 0.0;
+        _selectCatalogItem(item['name'].toString(), savedPrice);
+        return;
+      }
+    }
     setState(() {
-      _pendingItemName = name.trim();
+      _pendingItemName = trimmed;
       _addUser(_pendingItemName);
       _step = _BotStep.chooseQty;
       _addBot('How many "$_pendingItemName"?');
@@ -287,12 +504,22 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
       taxId: _businessProfile['taxId'] ?? '',
     );
     final key = '$_invoiceNumber (${_clientCompany.split(' ').first})';
-    await Hive.box<InvoiceInfo>('invoiceBox').put(key, info);
-    if (mounted) {
-      setState(() => _savedToHistory = true);
-      (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
-        SnackBar(content: Text('Saved "$key"')),
-      );
+    try {
+      await Hive.box<InvoiceInfo>('invoiceBox').put(key, info);
+      if (mounted) {
+        setState(() => _savedToHistory = true);
+        (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
+          SnackBar(content: Text('Saved "$key"')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
+          const SnackBar(
+            content: Text('Could not save invoice. Check free device storage.'),
+          ),
+        );
+      }
     }
   }
 
@@ -348,6 +575,19 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
     _inputController.clear();
 
     switch (_step) {
+      case _BotStep.chooseDocType:
+        final lower = text.toLowerCase();
+        if (lower.contains('summary') ||
+            lower.contains('stats') ||
+            lower.contains('analytics') ||
+            lower.contains('unpaid') ||
+            lower.contains('report')) {
+          _showAnalyticsSummary();
+        } else if (!_trySmartParse(text)) {
+          _addUser(text);
+          _addBot('Try: "Bill Rahul 2x Design 5000 18%" or "summary" or tap below.');
+        }
+        break;
       case _BotStep.chooseClient:
         _selectClient(name: text);
         break;
@@ -362,7 +602,6 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
         final price = double.tryParse(text);
         if (price != null && price >= 0) _enterPrice(price);
         break;
-      case _BotStep.chooseDocType:
       case _BotStep.chooseGst:
       case _BotStep.ready:
         break;
@@ -373,12 +612,14 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final showTextInput = _step == _BotStep.chooseClient ||
+    final showTextInput = _step == _BotStep.chooseDocType ||
+        _step == _BotStep.chooseClient ||
         _step == _BotStep.chooseItem ||
         _step == _BotStep.chooseQty ||
         _step == _BotStep.enterPrice;
 
     final hintText = switch (_step) {
+      _BotStep.chooseDocType => 'e.g. "Bill Rahul 2x Design 5000 18%"',
       _BotStep.chooseClient => 'Type customer name...',
       _BotStep.chooseItem => 'Type item name...',
       _BotStep.chooseQty => 'Type quantity (e.g. 2)...',
@@ -515,39 +756,90 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
   Widget _buildQuickReplies(ColorScheme colorScheme) {
     switch (_step) {
       case _BotStep.chooseDocType:
+        final recent = _getRecentInvoices();
+        final templates = AppSettingsController.getBillTemplates().take(3);
         return Wrap(
           spacing: 8,
           runSpacing: 8,
           children: [
             _chip('Tax Invoice', () => _selectDocType(false), primary: true),
             _chip('Estimate / Quote', () => _selectDocType(true)),
+            _chip('Credit Note', () => _selectDocType(false, isCreditNote: true)),
+            _chip('Summary', _showAnalyticsSummary),
+            ...templates.map(
+              (tpl) => _chip(
+                'Template: ${tpl['name']}',
+                () => setState(() {
+                  final rawItems = (tpl['items'] as List?) ?? [];
+                  _items
+                    ..clear()
+                    ..addAll(
+                      rawItems.whereType<Map>().map(
+                        (m) => InvoicePdfLineItem(
+                          description: m['description'].toString(),
+                          quantity: (m['quantity'] as num?)?.toDouble() ?? 1.0,
+                          price: (m['price'] as num?)?.toDouble() ?? 0.0,
+                        ),
+                      ),
+                    );
+                  _taxPercentage = (tpl['taxPercentage'] as num?)?.toDouble() ?? 0.0;
+                  _addUser('Template: ${tpl['name']}');
+                  _step = _BotStep.chooseClient;
+                  _addBot('Loaded "${tpl['name']}" (${_items.length} items, ${_taxPercentage.toInt()}% GST). Who is this bill for?');
+                }),
+              ),
+            ),
+            ...recent.map(
+              (inv) => _chip(
+                'Repeat: ${inv.clientCompany} (#${inv.invoiceNumber})',
+                () => _repeatInvoice(inv),
+              ),
+            ),
           ],
         );
 
       case _BotStep.chooseClient:
         final clients = _getSavedClients();
-        if (clients.isEmpty) {
-          return Text(
-            'Type your customer\'s name below to continue.',
-            style: TextStyle(fontSize: 12, color: colorScheme.onSurfaceVariant),
-          );
-        }
+        final contactsChip = ActionChip(
+          avatar: const Icon(Icons.contacts_outlined, size: 16),
+          label: const Text('Contacts'),
+          onPressed: () async {
+            try {
+              final contact =
+                  await FlutterNativeContactPicker().selectContact();
+              if (contact == null || !mounted) return;
+              final name = contact.fullName?.trim() ?? '';
+              if (name.isNotEmpty) {
+                _selectClient(name: name);
+              }
+            } catch (_) {
+              if (!mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('Could not open Contacts on this device'),
+                ),
+              );
+            }
+          },
+        );
         return Wrap(
           spacing: 8,
           runSpacing: 8,
-          children: clients
-              .map(
-                (c) => _chip(
-                  c.clientCompany,
-                  () => _selectClient(
-                    name: c.clientCompany,
-                    email: c.clientEmail,
-                    city: c.clientCityStateZip,
-                    country: c.clientCountry,
+          children: [
+            contactsChip,
+            ...clients
+                .map(
+                  (c) => _chip(
+                    c.clientCompany,
+                    () => _selectClient(
+                      name: c.clientCompany,
+                      email: c.clientEmail,
+                      city: c.clientCityStateZip,
+                      country: c.clientCountry,
+                    ),
                   ),
                 ),
-              )
-              .toList(),
+          ],
         );
 
       case _BotStep.chooseItem:
@@ -601,8 +893,64 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
         );
 
       case _BotStep.ready:
-        return Row(
+        final subtotal = _items.fold<double>(0.0, (s, e) => s + e.lineTotal);
+        final grandTotal = subtotal * (1 + _taxPercentage / 100);
+        final balanceDue = (grandTotal - _amountPaid).clamp(0.0, double.infinity);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
           children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                _chip(
+                  _amountPaid > 0
+                      ? 'Paid: $_currency${_amountPaid.toStringAsFixed(0)} (Due: $_currency${balanceDue.toStringAsFixed(0)})'
+                      : 'Mark 50% Advance',
+                  () => setState(() {
+                    _amountPaid = _amountPaid > 0 ? 0.0 : grandTotal * 0.5;
+                    final due = (grandTotal - _amountPaid).clamp(0.0, double.infinity);
+                    _addBot(
+                      _amountPaid > 0
+                          ? 'Recorded advance: $_currency${_amountPaid.toStringAsFixed(0)}. Balance Due: $_currency${due.toStringAsFixed(0)}.'
+                          : 'Cleared advance payment.',
+                    );
+                  }),
+                ),
+                _chip(
+                  'Mark Full Paid',
+                  () => setState(() {
+                    _amountPaid = grandTotal;
+                    _addBot('Marked Full Paid ($_currency${grandTotal.toStringAsFixed(0)}). Balance Due: ${_currency}0.');
+                  }),
+                ),
+                _chip(
+                  'Save Template',
+                  () async {
+                    final tplName = _clientCompany.isNotEmpty
+                        ? _clientCompany
+                        : (_items.isNotEmpty ? _items.first.description : 'Preset');
+                    await AppSettingsController.saveBillTemplate(
+                      name: tplName,
+                      taxPercentage: _taxPercentage,
+                      items: _items
+                          .map((e) => {
+                                'description': e.description,
+                                'quantity': e.quantity,
+                                'price': e.price,
+                              })
+                          .toList(),
+                    );
+                    if (!mounted) return;
+                    setState(() => _addBot('Saved "$tplName" as a reusable template!'));
+                  },
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
             Expanded(
               child: OutlinedButton.icon(
                 onPressed: _savedToHistory ? null : _saveToHistory,
@@ -630,6 +978,8 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
                 label: const Text('Preview & Share PDF'),
               ),
             ),
+          ],
+        ),
           ],
         );
     }

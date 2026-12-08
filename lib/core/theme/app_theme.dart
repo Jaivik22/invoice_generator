@@ -113,6 +113,18 @@ class AppTheme {
           side: BorderSide(color: borderColor),
         ),
       ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: const Color(0xFFE8F5E9),
+        contentTextStyle: const TextStyle(
+          color: Color(0xFF1B5E20),
+          fontWeight: FontWeight.w500,
+        ),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: const BorderSide(color: Color(0xFFA5D6A7)),
+        ),
+      ),
     );
   }
 }

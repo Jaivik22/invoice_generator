@@ -112,6 +112,55 @@ class _InvoicePreviewScreenState extends State<InvoicePreviewScreen> {
             'Preview • #${widget.payload.invoiceNumber}',
             style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
           ),
+          actions: [
+            if (widget.payload.isEstimate)
+              TextButton.icon(
+                onPressed: () {
+                  final p = widget.payload;
+                  final newNum = p.invoiceNumber.startsWith('EST')
+                      ? p.invoiceNumber.replaceFirst('EST', 'INV')
+                      : 'INV-${DateTime.now().millisecondsSinceEpoch % 10000}';
+                  final converted = InvoicePdfPayload(
+                    invoiceNumber: newNum,
+                    issueDate: p.issueDate,
+                    dueDate: p.dueDate,
+                    isEstimate: false,
+                    businessName: p.businessName,
+                    businessEmail: p.businessEmail,
+                    businessPhone: p.businessPhone,
+                    businessAddress: p.businessAddress,
+                    businessGstin: p.businessGstin,
+                    clientName: p.clientName,
+                    clientCompany: p.clientCompany,
+                    clientAddress: p.clientAddress,
+                    clientEmail: p.clientEmail,
+                    clientGstin: p.clientGstin,
+                    currencySymbol: p.currencySymbol,
+                    taxPercentage: p.taxPercentage,
+                    discountPercentage: p.discountPercentage,
+                    notes: p.notes,
+                    upiUri: p.upiUri,
+                    items: p.items,
+                    logoBytes: p.logoBytes,
+                    signatureBytes: p.signatureBytes,
+                    stampBytes: p.stampBytes,
+                    showSignatory: p.showSignatory,
+                    signatoryAlignment: p.signatoryAlignment,
+                    isInterState: p.isInterState,
+                  );
+                  Navigator.of(context).pushReplacement(
+                    MaterialPageRoute(
+                      builder: (_) => InvoicePreviewScreen(
+                        payload: converted,
+                        initialTemplate: _template,
+                      ),
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.receipt_long_rounded, size: 18),
+                label: const Text('To Invoice'),
+              ),
+          ],
         ),
         body: Column(
           children: [
