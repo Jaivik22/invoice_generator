@@ -162,6 +162,7 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
 
   final TextEditingController _clientCompanyController =
       TextEditingController();
+  final TextEditingController _clientPhoneController = TextEditingController();
   final TextEditingController _clientGstinController =
       TextEditingController();
   final TextEditingController _clientCityStateZipController =
@@ -200,6 +201,8 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
     _dueDateController.text = _dueDate;
 
     if (widget.invoiceKey != null && widget.invoiceKey!.isNotEmpty) {
+      _clientPhoneController.text =
+          AppSettingsController.getClientPhone(widget.invoiceKey!);
       _loadSavedInfo();
     } else {
       _applyDefaultBusinessAndNextNumber();
@@ -445,6 +448,7 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
     _companyCountryController.dispose();
     _taxIdController.dispose();
     _clientCompanyController.dispose();
+    _clientPhoneController.dispose();
     _clientGstinController.dispose();
     _clientCityStateZipController.dispose();
     _clientCountryController.dispose();
@@ -510,6 +514,10 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
   }
 
   Future<void> _saveInfo(String keyName) async {
+    await AppSettingsController.setClientPhone(
+      keyName,
+      _clientPhoneController.text,
+    );
     final invoice = InvoiceInfo(
       businessName: _businessName,
       businessAddress: _businessAddress,
@@ -554,6 +562,8 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
 
     if (box.containsKey(keyName)) {
       if (widget.invoiceKey != null && widget.invoiceKey!.isNotEmpty) {
+      _clientPhoneController.text =
+          AppSettingsController.getClientPhone(widget.invoiceKey!);
         await box.put(keyName, info);
         return true;
       } else {
@@ -2365,10 +2375,20 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                                     if (contact == null || !mounted) return;
                                     final name =
                                         contact.fullName?.trim() ?? '';
-                                    if (name.isNotEmpty) {
+                                    final phone =
+                                        (contact.phoneNumbers?.isNotEmpty ??
+                                                false)
+                                            ? contact.phoneNumbers!.first.trim()
+                                            : '';
+                                    if (name.isNotEmpty || phone.isNotEmpty) {
                                       setState(() {
-                                        _clientCompany = name;
-                                        _clientCompanyController.text = name;
+                                        if (name.isNotEmpty) {
+                                          _clientCompany = name;
+                                          _clientCompanyController.text = name;
+                                        }
+                                        if (phone.isNotEmpty) {
+                                          _clientPhoneController.text = phone;
+                                        }
                                       });
                                     }
                                   } catch (_) {
@@ -2397,6 +2417,16 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
                             ),
                             onChanged: (value) => _clientEmail = value,
                             // validator: (value) => value!.isEmpty ? 'Required' : null,
+                          ),
+                          const SizedBox(height: 12),
+                          TextFormField(
+                            controller: _clientPhoneController,
+                            keyboardType: TextInputType.phone,
+                            decoration: const InputDecoration(
+                              labelText: 'Client Mobile / WhatsApp',
+                              hintText: 'e.g. 919876543210',
+                              prefixIcon: Icon(Icons.phone_outlined),
+                            ),
                           ),
                           const SizedBox(height: 12),
                           TextFormField(

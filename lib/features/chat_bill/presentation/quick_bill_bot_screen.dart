@@ -45,6 +45,7 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
   bool _isEstimate = false;
   bool _isCreditNote = false;
   String _clientCompany = '';
+  String _clientPhone = '';
   String _clientEmail = '';
   String _clientCityStateZip = '';
   String _clientCountry = '';
@@ -351,8 +352,10 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
     String email = '',
     String city = '',
     String country = '',
+    String phone = '',
   }) {
     if (name.trim().isEmpty) return;
+    _clientPhone = phone.trim();
     final lastInv = _lastInvoiceForClient(name);
     setState(() {
       _clientCompany = name.trim();
@@ -506,6 +509,7 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
     final key = '$_invoiceNumber (${_clientCompany.split(' ').first})';
     try {
       await Hive.box<InvoiceInfo>('invoiceBox').put(key, info);
+      await AppSettingsController.setClientPhone(key, _clientPhone);
       if (mounted) {
         setState(() => _savedToHistory = true);
         (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
@@ -809,8 +813,11 @@ class _QuickBillBotScreenState extends State<QuickBillBotScreen> {
                   await FlutterNativeContactPicker().selectContact();
               if (contact == null || !mounted) return;
               final name = contact.fullName?.trim() ?? '';
+              final phone = (contact.phoneNumbers?.isNotEmpty ?? false)
+                  ? contact.phoneNumbers!.first.trim()
+                  : '';
               if (name.isNotEmpty) {
-                _selectClient(name: name);
+                _selectClient(name: name, phone: phone);
               }
             } catch (_) {
               if (!mounted) return;

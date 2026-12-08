@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../core/debug/debug_seed_helper.dart';
 import '../core/theme/theme_controller.dart';
@@ -253,6 +254,20 @@ class _HomePageState extends State<HomePage>
                       ],
                     ),
                   ),
+                if (unpaidCount > 0) ...[
+                  const Divider(height: 24),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      icon: const Icon(Icons.send_rounded, size: 18),
+                      label: Text('Remind All Unpaid ($unpaidCount)'),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        _openRemindQueue();
+                      },
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -281,6 +296,57 @@ class _HomePageState extends State<HomePage>
     );
   }
 
+  Future<void> _promptBusinessNameIfNeeded() async {
+    if (!mounted) return;
+    final settingsBox =
+        Hive.isBoxOpen('appSettings') ? Hive.box('appSettings') : null;
+    if (settingsBox?.get('skippedBusinessNamePrompt', defaultValue: false) ==
+        true) {
+      return;
+    }
+    final profile = AppSettingsController.getDefaultBusinessProfile();
+    if ((profile['businessName'] ?? '').trim().isNotEmpty) return;
+
+    final ctrl = TextEditingController();
+    final save = await showDialog<bool>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        title: const Text('Your Business or Name'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          textCapitalization: TextCapitalization.words,
+          decoration: const InputDecoration(
+            hintText: 'e.g. Acme Studio or Your Name',
+            helperText: 'Shown in app & payment reminders',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, false),
+            child: const Text('Skip'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dCtx, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    final name = ctrl.text.trim();
+    Future.delayed(const Duration(milliseconds: 400), ctrl.dispose);
+    if (save == true && name.isNotEmpty) {
+      await AppSettingsController.saveDefaultBusinessProfile({
+        ...profile,
+        'businessName': name,
+      });
+      if (mounted) setState(() {});
+    } else if (save == false) {
+      await settingsBox?.put('skippedBusinessNamePrompt', true);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -294,10 +360,16 @@ class _HomePageState extends State<HomePage>
       _loadSavedKeys();
       if (mounted) {
         setState(() => _isReady = true);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _promptBusinessNameIfNeeded();
+        });
       }
     } catch (_) {
       if (mounted) {
         setState(() => _isReady = true);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _promptBusinessNameIfNeeded();
+        });
       }
     }
   }
@@ -406,71 +478,215 @@ class _HomePageState extends State<HomePage>
         settingsBox?.get('skipReminderPreview', defaultValue: false) == true;
 
     String textToSend = msg;
+    String sendMode = 'share';
+    String phoneDigits = '';
     if (!skipPreview && mounted) {
       final controller = TextEditingController(text: msg);
-      final send = await showDialog<bool>(
+      final phoneCtrl = TextEditingController(
+        text: AppSettingsController.getClientPhone(key),
+      );
+      final mode = await showDialog<String>(
         context: context,
         builder: (dCtx) => StatefulBuilder(
-          builder: (dCtx, setDialogState) => AlertDialog(
-            title: const Text('Reminder Preview'),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
+          builder: (dCtx, setDialogState) {
+            final hasPhone =
+                phoneCtrl.text.replaceAll(RegExp(r'\D'), '').isNotEmpty;
+            final cs = Theme.of(dCtx).colorScheme;
+            return AlertDialog(
+              insetPadding: const EdgeInsets.symmetric(
+                horizontal: 20,
+                vertical: 24,
+              ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+              ),
+              title: Row(
                 children: [
-                  TextField(
-                    controller: controller,
-                    maxLines: null,
-                    style: const TextStyle(fontSize: 13),
-                    decoration: InputDecoration(
-                      filled: true,
-                      fillColor: Theme.of(dCtx)
-                          .colorScheme
-                          .surfaceContainerHighest
-                          .withValues(alpha: 0.5),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
+                  Icon(
+                    Icons.notifications_active_outlined,
+                    size: 22,
+                    color: cs.primary,
                   ),
-                  const SizedBox(height: 8),
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text(
-                      'Skip preview next time',
-                      style: TextStyle(fontSize: 13),
-                    ),
-                    value: skipPreview,
-                    onChanged: (val) async {
-                      skipPreview = val;
-                      await settingsBox?.put('skipReminderPreview', val);
-                      setDialogState(() {});
-                    },
+                  const SizedBox(width: 8),
+                  const Text(
+                    'Reminder Preview',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
                   ),
                 ],
               ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dCtx, false),
-                child: const Text('Cancel'),
+              content: SizedBox(
+                width: double.maxFinite,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      TextField(
+                        controller: controller,
+                        minLines: 4,
+                        maxLines: 6,
+                        style: const TextStyle(fontSize: 13, height: 1.4),
+                        decoration: InputDecoration(
+                          labelText: 'Message',
+                          alignLabelWithHint: true,
+                          filled: true,
+                          fillColor: cs.surfaceContainerLowest,
+                          contentPadding: const EdgeInsets.all(12),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: phoneCtrl,
+                        keyboardType: TextInputType.phone,
+                        style: const TextStyle(fontSize: 13),
+                        onChanged: (_) => setDialogState(() {}),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          labelText: 'WhatsApp Number (optional)',
+                          hintText: 'e.g. 919876543210',
+                          prefixIcon: const Icon(Icons.phone_outlined, size: 18),
+                          suffixIcon: hasPhone
+                              ? IconButton(
+                                  icon: const Icon(Icons.close, size: 18),
+                                  onPressed: () {
+                                    phoneCtrl.clear();
+                                    setDialogState(() {});
+                                  },
+                                )
+                              : null,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      SwitchListTile(
+                        dense: true,
+                        visualDensity: VisualDensity.compact,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          'Skip preview next time',
+                          style: TextStyle(fontSize: 13),
+                        ),
+                        value: skipPreview,
+                        onChanged: (val) async {
+                          skipPreview = val;
+                          await settingsBox?.put('skipReminderPreview', val);
+                          setDialogState(() {});
+                        },
+                      ),
+                    ],
+                  ),
+                ),
               ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dCtx, true),
-                child: const Text('Send'),
-              ),
-            ],
-          ),
+              actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dCtx),
+                  child: const Text('Cancel'),
+                ),
+                if (hasPhone) ...[
+                  OutlinedButton(
+                    onPressed: () => Navigator.pop(dCtx, 'share'),
+                    child: const Text('Share'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(dCtx, 'whatsapp'),
+                    child: const Text('WhatsApp'),
+                  ),
+                ] else
+                  FilledButton(
+                    onPressed: () => Navigator.pop(dCtx, 'share'),
+                    child: const Text('Send'),
+                  ),
+              ],
+            );
+          },
         ),
       );
       final edited = controller.text.trim();
-      Future.delayed(const Duration(milliseconds: 400), controller.dispose);
-      if (send != true) return;
+      phoneDigits = phoneCtrl.text.replaceAll(RegExp(r'\D'), '');
+      Future.delayed(const Duration(milliseconds: 400), () {
+        controller.dispose();
+        phoneCtrl.dispose();
+      });
+      if (mode == null) return;
+      sendMode = mode;
       if (edited.isNotEmpty) textToSend = edited;
     }
 
+    if (sendMode == 'whatsapp') {
+      if (phoneDigits.isEmpty) {
+        if (mounted) {
+          (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
+            const SnackBar(content: Text('Enter a WhatsApp number first')),
+          );
+        }
+        return;
+      }
+      final uri = Uri.parse(
+        'https://wa.me/$phoneDigits?text=${Uri.encodeComponent(textToSend)}',
+      );
+      final launched =
+          await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!launched && mounted) {
+        (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(
+          const SnackBar(content: Text('Could not open WhatsApp')),
+        );
+      }
+      return;
+    }
+
     await SharePlus.instance.share(ShareParams(text: textToSend));
+  }
+
+  Future<void> _openRemindQueue() async {
+    if (!mounted) return;
+    final profile = AppSettingsController.getDefaultBusinessProfile();
+    final biz = (profile['businessName'] ?? '').trim();
+    final upi = (profile['upiId'] ?? '').trim();
+    final defaultMsg = [
+      'Hi, gentle reminder for your pending invoice payment.',
+      if (upi.isNotEmpty) 'UPI ID: $upi',
+      if (biz.isNotEmpty) 'Thank you,\n$biz' else 'Thank you!',
+    ].join('\n');
+
+    final ctrl = TextEditingController(text: defaultMsg);
+    final send = await showDialog<bool>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        title: const Text('Bulk Reminder'),
+        content: TextField(
+          controller: ctrl,
+          maxLines: 5,
+          style: const TextStyle(fontSize: 13),
+          decoration: const InputDecoration(
+            labelText: 'Common message',
+            helperText: 'Select multiple contacts in WhatsApp after tapping Share',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.icon(
+            icon: const Icon(Icons.share_rounded, size: 18),
+            label: const Text('Share'),
+            onPressed: () => Navigator.pop(dCtx, true),
+          ),
+        ],
+      ),
+    );
+    final text = ctrl.text.trim();
+    Future.delayed(const Duration(milliseconds: 400), ctrl.dispose);
+    if (send == true && text.isNotEmpty) {
+      await SharePlus.instance.share(ShareParams(text: text));
+    }
   }
 
   Future<void> _seedDebugInvoices() async {
@@ -582,11 +798,20 @@ class _HomePageState extends State<HomePage>
               ),
             ),
             // const SizedBox(width: 10),
-            const Text(
-              'Biller Pro',
-              style: TextStyle(
-                fontWeight: FontWeight.w700,
-                letterSpacing: -0.3,
+            Expanded(
+              child: Text(
+                (AppSettingsController.getDefaultBusinessProfile()['businessName'] ??
+                            '')
+                        .trim()
+                        .isNotEmpty
+                    ? AppSettingsController.getDefaultBusinessProfile()['businessName']!
+                        .trim()
+                    : 'Biller Pro',
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.3,
+                ),
               ),
             ),
           ],

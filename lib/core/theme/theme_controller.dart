@@ -121,6 +121,33 @@ class AppSettingsController {
     await Hive.box(_boxName).put(_statusesKey, map);
   }
 
+  static const String _clientPhonesKey = 'invoiceClientPhones';
+
+  static String getClientPhone(String invoiceKey) {
+    if (!Hive.isBoxOpen(_boxName) || invoiceKey.isEmpty) return '';
+    final raw = Hive.box(_boxName).get(_clientPhonesKey);
+    if (raw is Map) {
+      return raw[invoiceKey]?.toString() ?? '';
+    }
+    return '';
+  }
+
+  static Future<void> setClientPhone(String invoiceKey, String phone) async {
+    if (!Hive.isBoxOpen(_boxName) || invoiceKey.isEmpty) return;
+    final raw = Hive.box(_boxName).get(_clientPhonesKey);
+    final map = <String, String>{};
+    if (raw is Map) {
+      raw.forEach((k, v) => map[k.toString()] = v.toString());
+    }
+    final cleaned = phone.trim();
+    if (cleaned.isEmpty) {
+      map.remove(invoiceKey);
+    } else {
+      map[invoiceKey] = cleaned;
+    }
+    await Hive.box(_boxName).put(_clientPhonesKey, map);
+  }
+
   // Saved Item / Service Catalog
   static const String _catalogItemsKey = 'savedCatalogItems';
 
