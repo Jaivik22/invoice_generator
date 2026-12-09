@@ -1859,29 +1859,10 @@ class _InvoiceHomePageState extends State<InvoiceHomePage>
       ),
     );
 
-    // Request storage permission (needed for Android 10 and below)
-    if (Platform.isAndroid) {
-      await Permission.storage.request();
-    }
-
-    Directory? downloadsDir;
-
-    if (Platform.isAndroid || Platform.isIOS) {
-      downloadsDir =
-          await getExternalStorageDirectory(); // falls back to app dir
-    } else {
-      downloadsDir = await getDownloadsDirectory();
-    }
-
+    final output = await getTemporaryDirectory();
     final fileName = 'invoice_${DateTime.now().millisecondsSinceEpoch}.pdf';
-    final filePath = '/storage/emulated/0/Download/$fileName';
-    final file = File(filePath);
-
+    final file = File('${output.path}/$fileName');
     await file.writeAsBytes(await pdf.save());
-
-    final snackBar = SnackBar(content: Text('PDF saved to ${file.path}'));
-
-    await (ScaffoldMessenger.of(context)..clearSnackBars()).showSnackBar(snackBar).closed;
     await OpenFile.open(file.path);
   }
 

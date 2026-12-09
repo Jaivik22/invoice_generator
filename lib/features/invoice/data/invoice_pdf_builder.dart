@@ -2,6 +2,7 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:pdf/widgets.dart' as pw;
 import '../../../pdf/invoice_templates.dart';
+import '../../../core/calculation/invoice_calculator.dart';
 import '../domain/invoice_template.dart';
 
 class InvoicePdfLineItem {
@@ -121,6 +122,23 @@ class InvoicePdfPayload {
   double get taxAmount => subtotal * (taxPercentage / 100.0);
 
   double get grandTotal => subtotal + taxAmount;
+
+  /// Uses the same integer-paise rounding rules as invoice calculations.
+  int get grandTotalPaise {
+    final result = InvoiceCalculator.calculate(
+      items: items.map((item) => InvoiceLineInput(
+        name: item.description,
+        quantityMillis: (item.quantity * 1000).round(),
+        ratePaise: (item.price * 100).round(),
+        gstRateBps: (taxPercentage * 100).round(),
+      )).toList(),
+      documentType: isEstimate ? DocumentType.quotation : DocumentType.taxInvoice,
+      businessStateCode: '27',
+      placeOfSupplyStateCode: isInterState ? '29' : '27',
+      enableRoundOff: false,
+    );
+    return result.grandTotalPaise;
+  }
 }
 
 /// Builds a styled A4 PDF document using the 5 [InvoiceTemplates].
